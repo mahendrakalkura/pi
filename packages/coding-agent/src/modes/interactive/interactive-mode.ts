@@ -109,7 +109,6 @@ import {
 	defaultModelPerProvider,
 	findExactModelReferenceMatch,
 	findProviderDefault,
-	resolveModelScopeFromModels,
 } from "../../core/model-resolver.ts";
 import { CredentialSynchronizationError } from "../../core/model-runtime.ts";
 import { DefaultPackageManager } from "../../core/package-manager.ts";
