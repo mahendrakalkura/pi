@@ -4,7 +4,7 @@ export const UNDO_STACK_LIMIT = 1000;
 /**
  * Generic undo stack with clone-on-push semantics.
  *
- * Stores deep clones of state snapshots. Popped snapshots are returned
+ * Stores detached copies of state snapshots. Popped snapshots are returned
  * directly (no re-cloning) since they are already detached.
  *
  * Holds at most `UNDO_STACK_LIMIT` snapshots; pushing more drops the oldest. Each snapshot is a
@@ -12,11 +12,20 @@ export const UNDO_STACK_LIMIT = 1000;
  */
 export class UndoStack<S> {
 	private stack: S[] = [];
+	private readonly clone: (state: S) => S;
 
-	/** Push a deep clone of the given state onto the stack, dropping the oldest snapshot when full. */
+	/**
+	 * @param clone Copies a snapshot so that later changes to the live state do not reach it (default: a deep clone).
+	 *   Strings are immutable: a state that holds large strings can copy only what is changed in place.
+	 */
+	constructor(clone: (state: S) => S = (state) => structuredClone(state)) {
+		this.clone = clone;
+	}
+
+	/** Push a detached copy of the given state onto the stack, dropping the oldest snapshot when full. */
 	push(state: S): void {
 		if (this.stack.length >= UNDO_STACK_LIMIT) this.stack.shift();
-		this.stack.push(structuredClone(state));
+		this.stack.push(this.clone(state));
 	}
 
 	/** Pop and return the most recent snapshot, or undefined if empty. */
