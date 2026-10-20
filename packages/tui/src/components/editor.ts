@@ -293,6 +293,15 @@ function canWrapStandalone(line: string, lineWidth: number, maxWidth: number): b
 	return lineWidth >= 0 && (maxWidth >= 2 || lineWidth === line.length);
 }
 
+/**
+ * visibleWidth() of an editor line: for a line of standalone characters, their widths added up, without segmenting it
+ * (visibleWidth() segments any line with a character it does not measure directly, such as CJK, every time).
+ */
+function editorLineWidth(line: string): number {
+	const width = standaloneTextWidth(line);
+	return width >= 0 ? width : visibleWidth(line);
+}
+
 /** isWhitespaceChar() for a standalone character, by its code. */
 function isStandaloneWhitespace(line: string, i: number, code: number): boolean {
 	return code === 0x20 || (code > 0x7e && isWhitespaceChar(line[i]!));
@@ -2000,7 +2009,7 @@ export class Editor implements Component, Focusable {
 				// markers wraps the same from its plain graphemes, which wordWrapStandaloneLine() does without segmenting it.
 				const standaloneWidth = this.hasNoPasteMarkers(line) ? standaloneTextWidth(line) : -1;
 				lineChunks =
-					visibleWidth(line) <= width
+					editorLineWidth(line) <= width
 						? [{ text: line, startIndex: 0, endIndex: line.length }]
 						: canWrapStandalone(line, standaloneWidth, width)
 							? wordWrapStandaloneLine(line, width, standaloneWidth)
