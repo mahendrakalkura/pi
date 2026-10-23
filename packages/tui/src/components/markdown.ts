@@ -703,10 +703,12 @@ function replaceTabs(text: string): string {
 	for (let i = textsWithoutTabs.length - 1; i >= 0 && replaced === undefined; i--) {
 		const entry = textsWithoutTabs[i];
 		if (text.length >= entry.text.length && text.startsWith(entry.text)) {
+			// (The added text as a string of its own: a part of `text` keeps all of `text` in memory, and the result keeps
+			// the part, as the next result keeps this one: every chunk of a reply would keep the whole reply as it was.)
 			replaced =
 				text.length === entry.text.length
 					? entry.replaced
-					: entry.replaced + text.slice(entry.text.length).replace(/\t/g, "   ");
+					: entry.replaced + ownString(text.slice(entry.text.length)).replace(/\t/g, "   ");
 			textsWithoutTabs.splice(i, 1);
 		}
 	}
