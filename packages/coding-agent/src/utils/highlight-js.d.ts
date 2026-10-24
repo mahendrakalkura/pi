@@ -1,5 +1,7 @@
 interface HighlightJsResult {
 	value: string;
+	/** What made the result (its token tree): the emitter class the API is configured with. */
+	emitter: unknown;
 }
 
 interface HighlightJsOptions {
@@ -19,6 +21,7 @@ interface HighlightJsApi {
 	getLanguage(name: string): HighlightJsLanguageDefinition | undefined;
 	listLanguages(): string[];
 	registerLanguage(name: string, language: HighlightJsLanguageFactory): void;
+	configure(options: { __emitter?: new (options: unknown) => unknown }): void;
 }
 
 declare module "highlight.js/lib/core.js" {
