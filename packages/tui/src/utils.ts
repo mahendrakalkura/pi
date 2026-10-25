@@ -46,6 +46,11 @@ const markCharRegex = /^\p{Mark}$/v;
 const terminalSpacingMarkRegex =
 	/^(?:[\p{Spacing_Mark}--[\u1734\u302E\u302F]]|[\u065F\u0F7F\u102B\u102C\u1031\u1033-\u1035\u1038\u103A-\u103E])+$/v;
 const rgiEmojiRegex = /^\p{RGI_Emoji}$/v;
+// RGI_Emoji restricted to a single code point: Emoji_Presentation without the regional indicators
+// (test/rgi-emoji-single-code-point.test.ts checks every code point). The first test of rgiEmojiRegex
+// builds its matcher for all of RGI_Emoji's sequences, which costs tens of millions of instructions
+// for each string width; this one costs about as much as the other property regexes.
+const singleCodePointEmojiRegex = /^(?![\u{1F1E6}-\u{1F1FF}])\p{Emoji_Presentation}$/u;
 
 // Cache for non-ASCII strings. A long transcript has thousands of such lines; at 512 entries a frame that measured
 // them evicted every entry before it came round again. The keys are the measured strings, mostly display lines.
@@ -175,6 +180,12 @@ function finalizeTruncatedResult(
 	return pad ? result + " ".repeat(Math.max(0, maxWidth - visibleWidth)) : result;
 }
 
+/** Whether a grapheme cluster matches `rgiEmojiRegex`. Exported for its test. */
+export function isRgiEmoji(segment: string): boolean {
+	const singleCodePoint = segment.length === (segment.codePointAt(0)! > 0xffff ? 2 : 1);
+	return singleCodePoint ? singleCodePointEmojiRegex.test(segment) : rgiEmojiRegex.test(segment);
+}
+
 /**
  * Whether a UTF-16 unit always forms a grapheme cluster on its own: printable ASCII, Latin, Greek,
  * Cyrillic, punctuation, arrows, box drawing, symbols, kana, CJK ideographs and fullwidth forms. These ranges
@@ -276,7 +287,7 @@ function clusterWidth(segment: string): number {
 	}
 
 	// Emoji check with pre-filter
-	if (couldBeEmoji(segment) && rgiEmojiRegex.test(segment)) {
+	if (couldBeEmoji(segment) && isRgiEmoji(segment)) {
 		return 2;
 	}
 
