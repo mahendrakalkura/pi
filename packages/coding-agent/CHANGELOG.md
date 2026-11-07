@@ -49,6 +49,10 @@
 - When you use Radius, Pi now defaults to the model Radius recommends for your account. An explicit selection, a resumed session’s model, or a saved preference takes precedence
 - The OAuth sign-in landing page follows the system's light or dark appearance (was dark only)
 
+### Changed
+
+- Compiled binaries load jiti's Babel transform only when an extension file is not in jiti's cache yet. A start with extensions installed used to evaluate it every time: `pi -p` with one npm extension takes 12% fewer instructions, the TUI reaches its first frame with 19% fewer, and the process uses 4-6 MB less memory
+
 ### Fixed
 
 - Fixed the thinking level selectors showing token budgets (`high` as ~16k tokens, `xhigh` as ~32k) that most models do not use: adaptive Claude, GPT-5 and Gemini 3 models take an effort level, and budget-based models send 16k tokens for `xhigh` too. The selectors now describe the levels without token counts
