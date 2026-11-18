@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { deleteKittyImage, getMaxKittyImageRows, isImageLine } from "./terminal-image.ts";
-import { SEGMENT_RESET, type TUI, TuiBase, type TuiStopOptions } from "./tui.ts";
+import { type LiveLines, renderLiveLines, SEGMENT_RESET, type TUI, TuiBase, type TuiStopOptions } from "./tui.ts";
 import { visibleWidth } from "./utils.ts";
 
 /** OSC 133 prompt markers at the start of a rendered line. Fullscreen uses them for prompt navigation. */
@@ -126,6 +126,10 @@ interface PreparedFrame {
 	/** Rows whose line may hold a Kitty image. */
 	kittyRows: Set<number>;
 	cursorPos: { row: number; col: number } | null;
+	/** Leading rows that are the frame before's rows, unread: the diff starts after them. */
+	unchanged: number;
+	/** The root's live lines and the revision `rawLines` were taken at (renderLiveLines()). */
+	live?: { live: LiveLines; revision: number; width: number };
 }
 
 export interface TuiMainScreenRenderState {
@@ -147,6 +151,8 @@ export class TuiMainScreen extends TuiBase implements TUI {
 	private previousPureRows = 0;
 	private previousKittyRows: ReadonlySet<number> = new Set();
 	private previousKittyImageIds = new Set<number>();
+	/** The root's live lines and the revision the last frame was rendered from (renderLiveLines()). */
+	private frameLive?: { live: LiveLines; revision: number; width: number };
 	private previousWidth = 0;
 	private previousHeight = 0;
 	private cursorRow = 0;
@@ -167,6 +173,7 @@ export class TuiMainScreen extends TuiBase implements TUI {
 	}
 
 	restoreRenderState(state: TuiMainScreenRenderState): void {
+		this.frameLive = undefined;
 		this.previousLines = state.previousLines.map((line) => (isImageLine(line) ? REDRAW_LINE : line));
 		this.previousRawLines = [];
 		this.previousPureRows = 0;
@@ -181,6 +188,7 @@ export class TuiMainScreen extends TuiBase implements TUI {
 	}
 
 	protected override resetRenderState(): void {
+		this.frameLive = undefined;
 		this.previousLines = [];
 		this.previousRawLines = [];
 		this.previousPureRows = 0;
@@ -215,14 +223,43 @@ export class TuiMainScreen extends TuiBase implements TUI {
 	 *
 	 * The SEGMENT_RESET ending each text line is written with it, not stored: most lines then need
 	 * no change and are kept as the components' own strings instead of a second copy.
+	 *
+	 * The root's live lines (renderLiveLines()) also say which leading lines are what they were the frame before: up to
+	 * the first one changed, above the rows the cursor and overlays are drawn in, this frame and the one before. Those
+	 * rows are taken from the frame before without reading them, and the diff starts after them, so a frame costs time in
+	 * proportion to what changed, not to the length of the transcript.
 	 */
 	private prepareFrame(width: number, height: number): PreparedFrame {
-		const rawLines = this.render(width);
+		const live = renderLiveLines(this, width);
+		// The frame before, when it was rendered from the same live lines at this width.
+		const before =
+			live !== undefined && this.frameLive?.live === live && this.frameLive.width === width
+				? this.frameLive
+				: undefined;
+		// (A copy of the live lines, which change at the next render: made again only when they changed.)
+		const rawLines: readonly string[] =
+			live === undefined
+				? this.render(width)
+				: before?.revision === live.revision
+					? this.previousRawLines
+					: live.lines.slice();
 		let pureRows = Math.max(0, rawLines.length - height);
 		const reuseEnd = Math.min(this.previousPureRows, pureRows);
-		let lines = new Array<string>(rawLines.length);
+		let unchanged = 0;
+		if (
+			live !== undefined &&
+			before !== undefined &&
+			this.previousWidth === width &&
+			this.previousHeight === height &&
+			!this.hasOverlayEntries
+		) {
+			unchanged = Math.max(0, Math.min(live.changedSince(before.revision), reuseEnd));
+		}
+		let lines = unchanged > 0 ? this.previousLines.slice(0, unchanged) : [];
+		lines.length = rawLines.length;
 		const kittyRows = new Set<number>();
-		for (let i = 0; i < rawLines.length; i++) {
+		for (const row of this.previousKittyRows) if (row < unchanged) kittyRows.add(row);
+		for (let i = unchanged; i < rawLines.length; i++) {
 			const raw = rawLines[i]!;
 			if (i < reuseEnd && raw === this.previousRawLines[i]) {
 				lines[i] = this.previousLines[i]!;
@@ -253,7 +290,8 @@ export class TuiMainScreen extends TuiBase implements TUI {
 		const cursorPos = this.extractCursorPosition(lines, height);
 
 		for (let i = pureRows; i < lines.length; i++) lines[i] = this.prepareLine(lines[i]!, i, kittyRows);
-		return { rawLines, lines, pureRows, kittyRows, cursorPos };
+		const frameLive = live === undefined ? undefined : { live, revision: live.revision, width };
+		return { rawLines, lines, pureRows, kittyRows, cursorPos, unchanged, live: frameLive };
 	}
 
 	/** Prepare one line and note its row in `kittyRows` if it may hold a Kitty image. */
@@ -271,6 +309,7 @@ export class TuiMainScreen extends TuiBase implements TUI {
 
 	/** Keep a frame's lines as the terminal's content, for the next frame's diff and reuse. */
 	private commitFrame(frame: PreparedFrame): void {
+		this.frameLive = frame.live;
 		this.previousLines = frame.lines;
 		this.previousRawLines = frame.rawLines;
 		this.previousPureRows = frame.pureRows;
@@ -457,7 +496,7 @@ export class TuiMainScreen extends TuiBase implements TUI {
 		let firstChanged = -1;
 		let lastChanged = -1;
 		const maxLines = Math.max(newLines.length, this.previousLines.length);
-		for (let i = 0; i < maxLines; i++) {
+		for (let i = Math.min(frame.unchanged, this.previousLines.length); i < maxLines; i++) {
 			// A missing row differs from every line, also from an empty one, so added and removed rows count as changed.
 			const oldLine = i < this.previousLines.length ? this.previousLines[i] : undefined;
 			const newLine = i < newLines.length ? newLines[i] : undefined;
