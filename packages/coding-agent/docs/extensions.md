@@ -1970,6 +1970,10 @@ pi.registerPendingNamespace(lab, ready);
 
 While a pending namespace has none of its tools, the `codemode` section lists it as `connecting`. A script may call its tools before they are registered (`tools.lab__run(...)`, `tools.lab.run(...)`, `tools.Lab.Run(...)`): the call shows as running and waits until the namespace stops being pending, a minute at most, then runs the tool of that name, or the one tool of the namespace whose name differs only in case and punctuation. Otherwise it fails, saying whether the namespace failed (the rejection's message), is still connecting, or has no such tool. `api()`, `searchTools()`, `describeTool()`, and `describeNamespace()` wait the same way for the pending namespaces they name; a search across namespaces answers right away and lists those still connecting. The MCP extension declares each server with `codemode` or `deferred` tools pending while it connects without tools registered.
 
+### pi.getCallableToolNames()
+
+`pi.getCallableToolNames()` returns the current session's tool names callable through `ctx.executeTool()`, including tools with `codemode` or `deferred` exposure. Use it with `pi.getActiveTools()` when copying a session's tool selection. Like `pi.getActiveTools()`, this method requires a bound session.
+
 ### pi.isToolAllowed(name)
 
 `pi.isToolAllowed(name)` checks the session's tool-name filter, including `--tools` and `--exclude-tools`. The check works during `session_start`, before the named tool registers. It does not register or activate a tool, and a `true` result does not guarantee the tool exists, is active, or will pass execution hooks. Like `pi.getActiveTools()`, this method throws if called during extension loading before the session binds.
