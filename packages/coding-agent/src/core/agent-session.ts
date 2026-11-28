@@ -4003,6 +4003,7 @@ export class AgentSession {
 		);
 		const previousRegistry = this._toolRegistry;
 		const previousActiveToolNames = this.getActiveToolNames();
+		const previousDeclarable = new Set([...this._toolRegistry.keys()].filter((name) => this._isDeclarable(name)));
 		const allowedTools = this._allowedTools;
 
 		const registeredTools = this._extensionRunner.getAllRegisteredTools();
@@ -4084,7 +4085,9 @@ export class AgentSession {
 		if (allowedTools) {
 			for (const toolName of this._toolRegistry.keys()) {
 				// Naming or matching a tool activates it even when it is not active by default. MCP tools
-				// kept registered without being named stay inactive.
+				// kept registered without being named stay inactive. A later refresh (a tool registered at
+				// runtime) activates only tools that are new, so a tool an extension turned off stays off
+				// (upstream #12399).
 				if (!allowedTools(toolName)) continue;
 				const selected = this._allowedAutoActivationNames?.has(toolName);
 				const inheritedDeferredMcp =
@@ -4092,7 +4095,8 @@ export class AgentSession {
 					!previousRegistry.has(toolName) &&
 					isMcpToolName(toolName) &&
 					this._getToolExposure(toolName) === "deferred";
-				if ((this._isDeclarable(toolName) && (selected ?? true)) || inheritedDeferredMcp) {
+				const isNew = options?.activeToolNames !== undefined || !previousDeclarable.has(toolName);
+				if (isNew && ((this._isDeclarable(toolName) && (selected ?? true)) || inheritedDeferredMcp)) {
 					nextActiveToolNames.push(toolName);
 				}
 			}
