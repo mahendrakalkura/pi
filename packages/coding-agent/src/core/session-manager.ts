@@ -2213,8 +2213,15 @@ export class SessionManager {
 
 		// Build tree
 		const cuts = this.linksMayCycle ? this._cycleCuts() : undefined;
+		const placed = entries.length !== this.byId.size ? new Set<string>() : undefined;
 		for (const entry of entries) {
 			const node = nodeMap.get(entry.id)!;
+			// A repeated ID is placed once, by the parent of the definition getEntry() returns: the links of its other
+			// occurrences could put the node below its own descendant.
+			if (placed) {
+				if (this.byId.get(entry.id) !== entry || placed.has(entry.id)) continue;
+				placed.add(entry.id);
+			}
 			if (entry.parentId === null || entry.parentId === entry.id || cuts?.has(entry.id)) {
 				roots.push(node);
 			} else {
