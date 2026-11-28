@@ -642,6 +642,7 @@ async function* iterateSseMessages(
 ): AsyncGenerator<ServerSentEvent> {
 	const reader = body.getReader();
 	const sse = new SseDecoder();
+	let finished = false;
 
 	try {
 		while (true) {
@@ -651,6 +652,7 @@ async function* iterateSseMessages(
 
 			const { value, done } = await reader.read();
 			if (done) {
+				finished = true;
 				break;
 			}
 
@@ -659,6 +661,9 @@ async function* iterateSseMessages(
 
 		yield* sse.end();
 	} finally {
+		// Stopped before the end (an error event, or the consumer stopped): cancel the body, which closes the connection
+		// instead of leaving the response open.
+		if (!finished) void reader.cancel().catch(() => {});
 		reader.releaseLock();
 	}
 }
