@@ -659,6 +659,18 @@ function parseSessionEntryLine(line: string): FileEntry | null {
 	}
 }
 
+/**
+ * Whether a line parsed after the header is a record: `{}`, `42` or `[1]` parse but are none, and are skipped like a
+ * malformed line (trust boundary: file input). Since version 2 every entry has an id; version 1 files get theirs on
+ * migration.
+ */
+function isSessionRecord(parsed: FileEntry, needsId: boolean): boolean {
+	const value: unknown = parsed;
+	if (typeof value !== "object" || value === null || typeof (value as { type?: unknown }).type !== "string")
+		return false;
+	return !needsId || parsed.type === "session" || typeof parsed.id === "string";
+}
+
 /** Exported for testing */
 export function loadEntriesFromFile(filePath: string): FileEntry[] {
 	const resolvedFilePath = normalizePath(filePath);
@@ -706,7 +718,12 @@ export function loadEntriesFromFile(filePath: string): FileEntry[] {
 	}
 
 	if (pending) appendFileSync(resolvedFilePath, "\n");
-	return entries;
+	// A line that parses but is not an entry ({}, 42, or a record without an id in a version 2+ file) is skipped like a
+	// malformed one.
+	const entriesHaveIds = ((header as SessionHeader).version ?? 1) >= 2;
+	return entries.every((entry) => isSessionRecord(entry, entriesHaveIds))
+		? entries
+		: entries.filter((entry) => isSessionRecord(entry, entriesHaveIds));
 }
 
 /**
