@@ -471,6 +471,8 @@ export class AgentSession {
 	private _eventListeners: AgentSessionEventListener[] = [];
 	private _isAgentRunActive = false;
 	private _promptPreflightCount = 0;
+	/** Calls of abort(), so a prompt can tell that an abort came while it was checked. */
+	private _abortCount = 0;
 	private _agentRunAbortRequested = false;
 	private _idleWaitPromise: Promise<void> | undefined;
 	private _resolveIdleWait: (() => void) | undefined;
@@ -1681,11 +1683,13 @@ export class AgentSession {
 	subscribe(listener: AgentSessionEventListener): () => void {
 		this._eventListeners.push(listener);
 
-		// Return unsubscribe function for this specific listener
+		// Return unsubscribe function for this specific listener. It replaces the array instead of splicing it: an
+		// _emit() in progress iterates the old one, so a listener that unsubscribes itself does not make the next
+		// listener miss the event (claim A5), as with Node's EventEmitter.
 		return () => {
 			const index = this._eventListeners.indexOf(listener);
 			if (index !== -1) {
-				this._eventListeners.splice(index, 1);
+				this._eventListeners = this._eventListeners.toSpliced(index, 1);
 			}
 		};
 	}
@@ -2473,6 +2477,7 @@ export class AgentSession {
 		// Reserve the context through async input hooks and auth checks so tree navigation cannot
 		// start meanwhile (#9154).
 		this._promptPreflightCount++;
+		const abortsBefore = this._abortCount;
 		let prepared: { text: string; images: ImageContent[] | undefined } | undefined;
 		try {
 			prepared = await this._preparePrompt(text, options);
@@ -2485,6 +2490,12 @@ export class AgentSession {
 			await this._validateModelAndAuth();
 		} finally {
 			this._promptPreflightCount--;
+		}
+		// An abort while the prompt was checked (input handlers, credential check) found no run to abort: it cancels
+		// the prompt (RPC abort, the interactive Esc).
+		if (this._abortCount !== abortsBefore) {
+			preflightResult?.("handled");
+			return;
 		}
 		// Check again: validating auth and returning from the awaits above yield, so a prompt sent in
 		// the same tick may have started a run meanwhile (#12186). Starting a second run would fail in
@@ -2925,6 +2936,7 @@ export class AgentSession {
 	 * Abort current operation and wait for agent to become idle.
 	 */
 	async abort(): Promise<void> {
+		this._abortCount++;
 		if (this._isAgentRunActive) {
 			this._agentRunAbortRequested = true;
 		}
