@@ -212,6 +212,30 @@ function loadNodeZlib(): typeof NodeZlib | null {
 	return (process as ProcessWithBuiltinModule).getBuiltinModule?.("node:zlib") ?? null;
 }
 
+/** Sessions whose Codex SSE requests are sent uncompressed after the backend rejected a zstd body (#12060). */
+const uncompressedSseSessions = new Set<string>();
+
+/**
+ * The Codex backend's answer to a zstd request body it could not take: exactly `400 {"detail":"Bad Request"}` (#12060).
+ * Other 400s, such as invalid parameters, carry their own message and are not resent.
+ */
+function isCompressedBodyRejection(status: number, errorText: string): boolean {
+	if (status !== 400) return false;
+	const parsed = parseJsonObject(errorText);
+	return parsed !== undefined && Object.keys(parsed).length === 1 && parsed.detail === "Bad Request";
+}
+
+function parseJsonObject(text: string): Record<string, unknown> | undefined {
+	try {
+		const value: unknown = JSON.parse(text);
+		return typeof value === "object" && value !== null && !Array.isArray(value)
+			? (value as Record<string, unknown>)
+			: undefined;
+	} catch {
+		return undefined;
+	}
+}
+
 // Returns the zstd-compressed body bytes, or null when compression is
 // unavailable (browser/Vite builds). Callers fall back to sending the
 // uncompressed JSON when this returns null.
@@ -397,11 +421,15 @@ export const stream: StreamFunction<"openai-codex-responses", OpenAICodexRespons
 			// Compress the request body once for the SSE path. The Codex backend
 			// decodes Content-Encoding: zstd; the WebSocket transport above sends the
 			// uncompressed JSON frame, matching the official Codex client.
-			const compressedBody = compressRequestBodyZstd(bodyJson);
+			const compressionSessionId = options?.sessionId;
+			let compressedBody =
+				compressionSessionId !== undefined && uncompressedSseSessions.has(compressionSessionId)
+					? null
+					: compressRequestBodyZstd(bodyJson);
 			if (compressedBody) {
 				sseHeaders.set("content-encoding", "zstd");
 			}
-			const sseBody: Uint8Array<ArrayBuffer> | string = compressedBody ?? bodyJson;
+			let sseBody: Uint8Array<ArrayBuffer> | string = compressedBody ?? bodyJson;
 
 			// Fetch with retry logic for rate limits and transient errors
 			let response: Response | undefined;
@@ -442,6 +470,16 @@ export const stream: StreamFunction<"openai-codex-responses", OpenAICodexRespons
 					}
 
 					const errorText = await response.text();
+					if (compressedBody && isCompressedBodyRejection(response.status, errorText)) {
+						// The backend sometimes rejects a valid zstd body (#12060). Send the same JSON uncompressed, once,
+						// without using a retry, and keep the session's later SSE requests uncompressed.
+						compressedBody = null;
+						sseHeaders.delete("content-encoding");
+						sseBody = bodyJson;
+						if (compressionSessionId !== undefined) uncompressedSseSessions.add(compressionSessionId);
+						attempt--;
+						continue;
+					}
 					if (attempt < maxRetries && isRetryableError(response.status, errorText)) {
 						const retryAfterDelayMs = getRetryAfterDelayMs(response.headers);
 						const delayMs =
@@ -989,6 +1027,8 @@ export function closeOpenAICodexWebSocketSessions(sessionId?: string): void {
 registerSessionResourceCleanup((sessionId) => {
 	closeOpenAICodexWebSocketSessions(sessionId);
 	resetOpenAICodexWebSocketDebugStats(sessionId);
+	if (sessionId === undefined) uncompressedSseSessions.clear();
+	else uncompressedSseSessions.delete(sessionId);
 });
 
 function isWebSocketSseFallbackActive(sessionId: string | undefined): boolean {
