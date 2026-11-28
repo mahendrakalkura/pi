@@ -2522,6 +2522,9 @@ export class SessionManager {
 		if (!sourceHeader) {
 			throw new Error(`Cannot fork: source session has no header: ${resolvedSourcePath}`);
 		}
+		// An older source (no entry ids in version 1) is migrated, as opening it would, before it is written under a
+		// current header: with that header no migration runs on the fork. The source file is left unchanged.
+		migrateToCurrentVersion(sourceEntries);
 
 		const dir = sessionDir ? normalizePath(sessionDir) : getDefaultSessionDir(resolvedTargetCwd);
 		if (!existsSync(dir)) {
