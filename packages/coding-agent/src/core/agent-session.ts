@@ -209,6 +209,12 @@ export function formatSkillInvocation(text: string): string {
 	return skill.userMessage ? `/skill:${skill.name} ${skill.userMessage}` : `/skill:${skill.name}`;
 }
 
+/**
+ * Built-in tools that declare `executionMode: "sequential"` so that the calls of one assistant message see their
+ * effects (upstream #11950). Nested calls of a script do not need it: the script orders them.
+ */
+const MESSAGE_ORDERED_TOOL_NAMES: ReadonlySet<string> = new Set(["bash", "powershell", "write", "edit"]);
+
 /** Tool execution events of calls a tool made through `ctx.executeTool()` carry `parentToolCallId`. */
 type WithParentToolCallId<E> = E extends {
 	type: "tool_execution_start" | "tool_execution_update" | "tool_execution_end";
@@ -569,6 +575,8 @@ export class AgentSession {
 
 	// Tool registry for extension getTools/setTools
 	private _toolRegistry: Map<string, AgentTool> = new Map();
+	/** `execute` of the registered built-in tools that are sequential only to order the calls of one message. */
+	private _messageOrderedExecutes = new WeakSet<AgentTool["execute"]>();
 	/** Created on the first `ctx.executeTool()` call. */
 	private _nestedToolCalls: NestedToolCallRunner | undefined;
 	private _commandToolCallId = 0;
@@ -900,8 +908,13 @@ export class AgentSession {
 		options: ExecuteToolOptions,
 	): Promise<AgentToolCallOutcome> {
 		this._nestedToolCalls ??= new NestedToolCallRunner({
-			getTools: () => this._getCallableTools(),
-			isSequential: () => this.agent.toolExecution === "sequential",
+			isExclusive: (name) => {
+				if (this.agent.toolExecution === "sequential") return true;
+				const tool = this._getCallableTools().find((candidate) => candidate.name === name);
+				// Built-in bash, write and edit are sequential to keep the order of one message's calls (upstream
+				// #11950). A script orders its nested calls itself, so they still run in parallel there.
+				return tool?.executionMode === "sequential" && !this._messageOrderedExecutes.has(tool.execute);
+			},
 			runToolCall: (toolCall, parentId, signal, onUpdate) => {
 				const assistantMessage =
 					this._commandToolMessages.get(parentId.split("/", 1)[0]!) ?? this._findLastAssistantMessage();
@@ -4055,6 +4068,14 @@ export class AgentSession {
 			toolRegistry.set(tool.name, tool);
 		}
 		this._toolRegistry = toolRegistry;
+		const messageOrderedExecutes = new WeakSet<AgentTool["execute"]>();
+		if (!this._baseToolsOverride) {
+			for (const tool of wrappedBuiltInTools) {
+				if (toolRegistry.get(tool.name) !== tool) continue;
+				if (MESSAGE_ORDERED_TOOL_NAMES.has(tool.name)) messageOrderedExecutes.add(tool.execute);
+			}
+		}
+		this._messageOrderedExecutes = messageOrderedExecutes;
 
 		const nextActiveToolNames = (
 			options?.activeToolNames ? [...options.activeToolNames] : [...previousActiveToolNames]
