@@ -188,6 +188,13 @@ const RETRYABLE_PROVIDER_ERROR_PATTERN = buildProviderErrorPattern([
 ]);
 
 /**
+ * DashScope (Alibaba Model Studio) reports its per-second and per-minute token throttle as HTTP 429 with the code
+ * `insufficient_quota`, which elsewhere means exhausted billing (#10656). Its own wording and code for the throttle
+ * are retried. "Free allocated quota exceeded" (the free tier used up) is not the throttle and stays final.
+ */
+const DASHSCOPE_THROTTLE_ERROR_PATTERN = /Throttling\.AllocationQuota|(?<!free )allocated quota exceeded/i;
+
+/**
  * Retry policy: bounded attempts with exponential backoff (`baseDelayMs * 2^(attempt-1)`).
  * `maxAgentDelayMs` caps each computed delay and defaults to 60 seconds.
  * Matches `settings.retry` (`enabled`, `maxRetries`, `baseDelayMs`, `maxAgentDelayMs`) in coding-agent; kept
@@ -333,6 +340,7 @@ export async function retryAssistantCall(
 export function isRetryableAssistantError(message: AssistantMessage): boolean {
 	if (message.stopReason !== "error" || !message.errorMessage) return false;
 	const errorMessage = message.errorMessage;
+	if (DASHSCOPE_THROTTLE_ERROR_PATTERN.test(errorMessage)) return true;
 	if (NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN.test(errorMessage)) return false;
 	return RETRYABLE_PROVIDER_ERROR_PATTERN.test(errorMessage);
 }
