@@ -341,6 +341,13 @@ describe("frames from reported changes", () => {
 		third.set("c2");
 		assert.deepStrictEqual(outer.render(10), ["a", "b", "c2"]);
 		assert.deepStrictEqual([first.renders, second.renders, third.renders], [1, 1, 2]);
+		assert.deepStrictEqual(outer.childComponents(), [first, inner]);
+		outer.render(10);
+		assert.deepStrictEqual(
+			[first.renders, second.renders, third.renders],
+			[1, 1, 2],
+			"a read-only walk reports nothing",
+		);
 		inner.children.splice(0, 0, new Counted("new"));
 		assert.deepStrictEqual(outer.render(10), ["a", "new", "b", "c2"]);
 		assert.deepStrictEqual([first.renders, second.renders, third.renders], [1, 1, 2], "moved children are kept");

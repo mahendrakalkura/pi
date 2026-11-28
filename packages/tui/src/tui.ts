@@ -858,6 +858,14 @@ export class Container implements Component {
 		return Object.hasOwn(this, "children") ? (this as { children: Component[] }).children : this.childList;
 	}
 
+	/**
+	 * The children, read-only, for a walk over the tree (the TUI's mount check). Unlike `children`, reading them reports
+	 * no change: the container keeps reporting its changes.
+	 */
+	childComponents(): readonly Component[] {
+		return this.ownChildren();
+	}
+
 	private noteChildrenUsed(): void {
 		this.childrenUsed = true;
 		this.reportChange();
@@ -1458,7 +1466,8 @@ export abstract class TuiBase extends Container implements TUI {
 	private containsComponent(root: Component, target: Component): boolean {
 		if (root === target) return true;
 		if (!(root instanceof Container)) return false;
-		return root.children.some((child) => this.containsComponent(child, target));
+		// (`children` would report a change for every container walked.)
+		return root.childComponents().some((child) => this.containsComponent(child, target));
 	}
 
 	/**

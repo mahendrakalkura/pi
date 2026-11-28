@@ -273,7 +273,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			render: (width) => super.render(width),
 			handleMouse: (event) => super.handleMouse(event),
 			invalidate: () => {
-				for (const child of this.children) child.invalidate();
+				for (const child of this.childComponents()) child.invalidate();
 			},
 		};
 		this.implicitScrollView = new ScrollView(this.implicitDocument, { follow: "end", primary: true });
