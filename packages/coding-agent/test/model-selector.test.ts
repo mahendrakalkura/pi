@@ -3,7 +3,7 @@ import { setKeybindings, type TUI } from "@earendil-works/pi-tui";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
 import { ModelSelectorComponent } from "../src/modes/interactive/components/model-selector.ts";
-import { initTheme, theme } from "../src/modes/interactive/theme/theme.ts";
+import { initTheme } from "../src/modes/interactive/theme/theme.ts";
 import { stripAnsi } from "../src/utils/ansi.ts";
 import { createHarness, type Harness } from "./suite/harness.ts";
 
@@ -85,7 +85,7 @@ describe("model selector", () => {
 		selector.dispose();
 	});
 
-	it("highlights the whole selected row", async () => {
+	it("colors the whole selected row with the accent foreground", async () => {
 		harness = await createHarness({
 			models: [
 				{ id: "alpha-1", name: "Alpha One" },
@@ -104,13 +104,13 @@ describe("model selector", () => {
 		const lines = selector.render(120);
 		const selectedLine = lines.find((line) => stripAnsi(line).includes("→"));
 		const otherLine = lines.find((line) => stripAnsi(line).includes("alpha-2"));
-		const background = theme.getBgAnsi("selectedBg");
+		const foreground = "\x1b[38;2;250;179;135m";
 
 		expect(selectedLine).toBeDefined();
-		expect(selectedLine!.startsWith(background)).toBe(true);
-		expect(selectedLine!.split("\x1b[49m")).toHaveLength(2);
-		expect(selectedLine).toContain(`│\x1b[49m`);
-		expect(otherLine).not.toContain(background);
+		expect(selectedLine!.startsWith(foreground)).toBe(true);
+		expect(selectedLine!.split("\x1b[39m")).toHaveLength(2);
+		expect(selectedLine).toContain(`│\x1b[39m`);
+		expect(otherLine).not.toContain(foreground);
 		selector.dispose();
 	});
 
