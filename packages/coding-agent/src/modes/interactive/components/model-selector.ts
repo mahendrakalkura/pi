@@ -80,6 +80,8 @@ function tierInfo(id: string): { stem: string; tier: number } | undefined {
 // Rows of the selector that are not table rows: borders, spacers, search input, hint, table head and frame.
 const SELECTOR_CHROME_ROWS = 12;
 const MIN_TABLE_ROWS = 5;
+const SELECTION_FOREGROUND = "\x1b[38;2;250;179;135m";
+const SELECTION_FOREGROUND_RESET = "\x1b[39m";
 // cli-table3 emits a top border, a head row, and a head separator before the first data row.
 const TABLE_HEADER_ROWS = 3;
 
@@ -366,19 +368,21 @@ export class ModelSelectorComponent extends Container implements Focusable {
 			});
 			for (const [index, item] of this.filteredModels.slice(start, start + size).entries()) {
 				const absolute = start + index;
-				const isSelected = absolute === this.selectedIndex;
-				const cursor = isSelected ? "→" : " ";
+				const cursor = absolute === this.selectedIndex ? "→" : " ";
 				const currentMarker = modelsAreEqual(this.currentModel, item.model) ? "✓" : " ";
 				const { client, vendor } = splitProvider(item.provider);
 				const cells = [client, vendor, item.id, item.model.name, this.isDefaultModel(item.model) ? "default" : ""];
-				table.push([
-					theme.fg("accent", `${cursor} ${currentMarker}`),
-					...cells.map((cell) => (isSelected ? theme.fg("accent", cell) : cell)),
-				]);
+				table.push([`${cursor} ${currentMarker}`, ...cells]);
 			}
 			const selectedLine = TABLE_HEADER_ROWS + this.selectedIndex - start;
 			for (const [index, line] of table.toString().split("\n").entries()) {
-				this.listContainer.addChild(new Text(index === selectedLine ? theme.bg("selectedBg", line) : line, 0, 0));
+				this.listContainer.addChild(
+					new Text(
+						index === selectedLine ? `${SELECTION_FOREGROUND}${line}${SELECTION_FOREGROUND_RESET}` : line,
+						0,
+						0,
+					),
+				);
 			}
 		}
 
