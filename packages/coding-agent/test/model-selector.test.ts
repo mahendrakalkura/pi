@@ -3,7 +3,7 @@ import { setKeybindings, type TUI } from "@earendil-works/pi-tui";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
 import { ModelSelectorComponent } from "../src/modes/interactive/components/model-selector.ts";
-import { initTheme } from "../src/modes/interactive/theme/theme.ts";
+import { initTheme, theme } from "../src/modes/interactive/theme/theme.ts";
 import { stripAnsi } from "../src/utils/ansi.ts";
 import { createHarness, type Harness } from "./suite/harness.ts";
 
@@ -82,6 +82,35 @@ describe("model selector", () => {
 		selector.handleInput("\x1b[A");
 		expect(getModelRow("current-model")).toBe("✓");
 		expect(getModelRow("browsed-model")).toBe("→");
+		selector.dispose();
+	});
+
+	it("highlights the whole selected row", async () => {
+		harness = await createHarness({
+			models: [
+				{ id: "alpha-1", name: "Alpha One" },
+				{ id: "alpha-2", name: "Alpha Two" },
+			],
+		});
+		const selector = new ModelSelectorComponent(
+			createFakeTui(),
+			harness.getModel("alpha-1")!,
+			harness.session.modelRuntime,
+			[],
+			() => {},
+			() => {},
+		);
+
+		const lines = selector.render(120);
+		const selectedLine = lines.find((line) => stripAnsi(line).includes("→"));
+		const otherLine = lines.find((line) => stripAnsi(line).includes("alpha-2"));
+		const background = theme.getBgAnsi("selectedBg");
+
+		expect(selectedLine).toBeDefined();
+		expect(selectedLine!.startsWith(background)).toBe(true);
+		expect(selectedLine!.split("\x1b[49m")).toHaveLength(2);
+		expect(selectedLine).toContain(`│\x1b[49m`);
+		expect(otherLine).not.toContain(background);
 		selector.dispose();
 	});
 
