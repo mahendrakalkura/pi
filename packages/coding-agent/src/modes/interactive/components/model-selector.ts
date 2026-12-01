@@ -80,6 +80,8 @@ function tierInfo(id: string): { stem: string; tier: number } | undefined {
 // Rows of the selector that are not table rows: borders, spacers, search input, hint, table head and frame.
 const SELECTOR_CHROME_ROWS = 12;
 const MIN_TABLE_ROWS = 5;
+// cli-table3 emits a top border, a head row, and a head separator before the first data row.
+const TABLE_HEADER_ROWS = 3;
 
 export function splitProvider(provider: string): { client: string; vendor: string } {
 	const dash = provider.indexOf("-");
@@ -374,8 +376,9 @@ export class ModelSelectorComponent extends Container implements Focusable {
 					...cells.map((cell) => (isSelected ? theme.fg("accent", cell) : cell)),
 				]);
 			}
-			for (const line of table.toString().split("\n")) {
-				this.listContainer.addChild(new Text(line, 0, 0));
+			const selectedLine = TABLE_HEADER_ROWS + this.selectedIndex - start;
+			for (const [index, line] of table.toString().split("\n").entries()) {
+				this.listContainer.addChild(new Text(index === selectedLine ? theme.bg("selectedBg", line) : line, 0, 0));
 			}
 		}
 
