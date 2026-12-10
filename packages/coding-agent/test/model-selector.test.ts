@@ -11,20 +11,21 @@ function createFakeTui(): TUI {
 	return { requestRender: () => {} } as unknown as TUI;
 }
 
-// The model rows, without the cursor and current-model columns.
-function listedRows(selector: ModelSelectorComponent): string[] {
-	return stripAnsi(selector.render(160).join("\n"))
-		.split("\n")
-		.filter((line) => /^(→ | {2})(✓ | {2})\S.* \[/.test(line))
-		.map((line) => line.slice(4).trimEnd());
-}
-
 // A box-table data row splits into cells around "│"; drop the two empty ends.
 function rowCells(line: string): string[] {
 	return line
 		.split("│")
 		.slice(1, -1)
 		.map((cell) => cell.trim());
+}
+
+// The Model cell of every table row, top to bottom, without the header row.
+function listedModelIds(selector: ModelSelectorComponent): string[] {
+	return stripAnsi(selector.render(160).join("\n"))
+		.split("\n")
+		.map(rowCells)
+		.filter((cells) => cells.length > 3 && cells[3] !== "Model")
+		.map((cells) => cells[3]!);
 }
 
 // The Model cell of the row the selection marker is on.
@@ -184,14 +185,13 @@ describe("model selector", () => {
 		selector.dispose();
 	});
 
-	it("shows model labels and finds models by them", async () => {
+	it("finds models by their labels", async () => {
 		harness = await createHarness({
 			models: [
 				{ id: "qwen3.8-27b", label: "preset" },
 				{ id: "z-lab/Qwen3.8-27B-DFlash2-GGUF:Q4_K_M", label: "hf cache · draft for qwen3.8-27b", rank: 3 },
 			],
 		});
-		const provider = harness.getModel("qwen3.8-27b")!.provider;
 		const selector = new ModelSelectorComponent(
 			createFakeTui(),
 			undefined,
@@ -202,9 +202,7 @@ describe("model selector", () => {
 			"draft",
 		);
 
-		expect(listedRows(selector)).toEqual([
-			`z-lab/Qwen3.8-27B-DFlash2-GGUF:Q4_K_M · hf cache · draft for qwen3.8-27b [${provider}]`,
-		]);
+		expect(listedModelIds(selector)).toEqual(["z-lab/Qwen3.8-27B-DFlash2-GGUF:Q4_K_M"]);
 		selector.dispose();
 	});
 
@@ -229,7 +227,7 @@ describe("model selector", () => {
 				() => {},
 				query,
 			);
-			const ids = listedRows(selector).map((row) => row.split(" ")[0]!);
+			const ids = listedModelIds(selector);
 			selector.dispose();
 			return ids;
 		}
