@@ -106,6 +106,9 @@ After the definitions: [ref][one] again.
 	pendingMath: "Compute:\n\n\\[\nx = \\frac{1}{2}\n",
 	hrAndSetext: "para\n---\n\npara\n\n---\n\n* * *\ntext\n===",
 	htmlInline: "a <b>bold</b> <!-- comment --> b\n\n<details>\n<summary>s</summary>\n\nbody\n\n</details>\n\nafter",
+	// An unclosed inline tag changes how the blocks after it lex: no autolinks inside <a>, escaped text inside <pre>.
+	unclosedTags:
+		"A <a href=x>open\n\nwww.example.com\n\n</a> www.example.org\n\nB <pre>raw\n\n*not em* & <\n\n</pre> *em*\n",
 };
 
 function random(seed: number): () => number {
