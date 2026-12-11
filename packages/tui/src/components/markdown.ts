@@ -360,6 +360,8 @@ interface LexedMarkdown {
 	resumable: boolean;
 	/** Whether the tokens were lexed from those of a shorter source (lexAddedMarkdown()), not from all of this one. */
 	pieced: boolean;
+	/** The first top-level token with an inline HTML tag in it (firstInlineHtml()), for a resumable source. */
+	inlineHtmlFrom: number;
 }
 
 /** The sources lexed last, most recent last: a message that is streaming in is lexed again each time it grows. */
@@ -423,6 +425,30 @@ function sameTokens(a: unknown, b: unknown): boolean {
 	return true;
 }
 
+/**
+ * Whether `value`, a token or a list of them, holds an inline HTML tag: marked's tag() sets the lexer's inLink (an `<a>`)
+ * and inRawBlock (a `<pre>`, `<code>`, `<kbd>` or `<script>`) for the texts lexed after it, in the blocks after it too.
+ * A token whose text marked lexes with neither set is lexed so whatever came before it.
+ */
+function hasInlineHtml(value: unknown): boolean {
+	if (typeof value !== "object" || value === null) return false;
+	if (Array.isArray(value)) return value.some(hasInlineHtml);
+	const token = value as Record<string, unknown>;
+	if (token.type === "html" && token.block === false) return true;
+	return (
+		hasInlineHtml(token.tokens) ||
+		hasInlineHtml(token.items) ||
+		hasInlineHtml(token.header) ||
+		hasInlineHtml(token.rows)
+	);
+}
+
+/** The first of `tokens` from `from` on that holds an inline HTML tag (hasInlineHtml()), or their count when none does. */
+function firstInlineHtml(tokens: readonly Token[], from: number): number {
+	for (let i = from; i < tokens.length; i++) if (hasInlineHtml(tokens[i])) return i;
+	return tokens.length;
+}
+
 let fastPaths = true;
 
 /** Block types that marked tries before a paragraph or a setext heading: what they are is known from their first line. */
@@ -454,9 +480,14 @@ const lexedFrom = new WeakMap<Token[], { tokens: WeakRef<Token[]>; shared: numbe
  * makes it an item of the list before it), so the block before it is not settled either: the blocks before those two are
  * what they were, and the text from the last two on is lexed. Once the last block is past that line, the block before it
  * is settled too when lastBlockSettlesOneBefore() says so, and only the last block is lexed.
- * Undefined when that would not give what lexing all of it gives: link definitions change how links before them read.
+ * Undefined when that would not give what lexing all of it gives: link definitions change how links before them read, and
+ * an inline HTML tag in the blocks kept (an unclosed `<a>` or `<pre>`) changes how the text after it lexes.
+ * With the tokens, the first of them that holds an inline HTML tag (LexedMarkdown.inlineHtmlFrom).
  */
-function lexAddedMarkdown(previous: LexedMarkdown, source: string): Token[] | undefined {
+function lexAddedMarkdown(
+	previous: LexedMarkdown,
+	source: string,
+): { tokens: Token[]; inlineHtmlFrom: number } | undefined {
 	let last = previous.tokens.length;
 	let lastBlock = -1;
 	for (let blocks = 0; blocks < 2; blocks++) {
@@ -470,6 +501,11 @@ function lexAddedMarkdown(previous: LexedMarkdown, source: string): Token[] | un
 		if (blocks === 0) lastBlock = last;
 	}
 	if (last <= 0) {
+		return undefined;
+	}
+	// The added text is lexed from the lexer's first state, which is the state after the blocks kept only when no inline
+	// HTML tag in them set inLink or inRawBlock.
+	if (previous.inlineHtmlFrom < last) {
 		return undefined;
 	}
 	// (The tokens of a resumable source add up to it: where the kept ones end is counted from the end, over the last few.)
@@ -517,7 +553,7 @@ function lexAddedMarkdown(previous: LexedMarkdown, source: string): Token[] | un
 		return undefined;
 	}
 	lexedFrom.set(tokens, { tokens: new WeakRef(previous.tokens), shared });
-	return tokens;
+	return { tokens, inlineHtmlFrom: firstInlineHtml(tokens, last) };
 }
 
 /**
@@ -555,7 +591,9 @@ function lexMarkdown(source: string, complete = false): TokensList {
 		}
 	}
 
-	let tokens = previous >= 0 ? lexAddedMarkdown(lexedMarkdown[previous], source) : undefined;
+	const added = previous >= 0 ? lexAddedMarkdown(lexedMarkdown[previous], source) : undefined;
+	let tokens = added?.tokens;
+	let inlineHtmlFrom = added?.inlineHtmlFrom ?? 0;
 	const pieced = tokens !== undefined;
 	let resumable = pieced;
 	if (!tokens) {
@@ -570,6 +608,7 @@ function lexMarkdown(source: string, complete = false): TokensList {
 		}
 		// (The lexer rewrites line endings: only when the tokens add up to the source is it known where each begins.)
 		resumable = !hasLinkDefinitions(tokens) && length === source.length;
+		inlineHtmlFrom = resumable ? firstInlineHtml(tokens, 0) : 0;
 	}
 	trimPartialClosingFences(tokens);
 
@@ -577,7 +616,7 @@ function lexMarkdown(source: string, complete = false): TokensList {
 		// The shorter source is not coming back.
 		lexedMarkdown.splice(previous, 1);
 	}
-	lexedMarkdown.push({ source, tokens: tokens as TokensList, resumable, pieced });
+	lexedMarkdown.push({ source, tokens: tokens as TokensList, resumable, pieced, inlineHtmlFrom });
 	if (lexedMarkdown.length > LEXED_MARKDOWN_KEPT) {
 		lexedMarkdown.shift();
 	}
