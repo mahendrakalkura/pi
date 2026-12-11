@@ -256,6 +256,11 @@ env -i PATH="$PATH" HOME="$HOME" mise exec node@24 -- bash ./test.sh
 # test.sh passes in full under fish, the account shell on both machines; any failure stops the sync.
 # Chord's `test/host/route-admission.test.ts` fails on Node 24.21.0 and passes on 24.22.3 (2026-11-27 sync).
 # `mise exec node@24` runs the newest installed 24.x, so run `mise install node@24` before the gate.
+# The seven upstream "compiles nothing once prepared (D83)" tests from 28e57fcbe (chord `named-query`, `list-cost`,
+# `export`, and `engine`, durable `sqlite-storage` and `store-storage`) fail on SQLite 3.54.1, which Node 24.22.3 and
+# later ship. They pass on Node 24.21.0 (SQLite 3.53.4) and skip on Node 22, which upstream CI uses. The fork does not
+# touch chord or durable, and the binary runs on Bun's SQLite, so the 2026-12-11 sync accepted these seven failures
+# and continued. Any other failure still stops the sync.
 
 # 4. Extension packages, then the binary with the dotfiles extensions compiled in.
 (cd packages/coding-agent/bundle && mise exec node@24 -- npm install --no-audit --no-fund)
