@@ -265,6 +265,9 @@ env -i PATH="$PATH" HOME="$HOME" mise exec node@24 -- bash ./test.sh
 # later ship. They pass on Node 24.21.0 (SQLite 3.53.4) and skip on Node 22, which upstream CI uses. The fork does not
 # touch chord or durable, and the binary runs on Bun's SQLite, so the 2026-12-11 sync accepted these seven failures
 # and continued. The 2026-12-11 sync reproduced all seven in a clean `origin/main` worktree on Node 24.24.0.
+# Since upstream 3e4531419 `npm test` runs every package's suite in one vitest run, and its `durable-evicting` project
+# runs durable's suite again with `PI_DURABLE_DOCUMENT_RETENTION_MS=0`, so the two durable tests fail twice and the run
+# reports nine failed tests in eight files (2026-12-12 sync).
 # pi-env's `test/kept-terminal.test.ts` "drops a terminal whose holder was killed" fails now and then with `kill ESRCH`
 # at `process.kill(terminal.pid, "SIGKILL")`: the orphaned `sleep` exits between the test's `alive()` check and the
 # kill. On the laptop on 2026-12-11 it failed in 2 of 40 runs of a clean `origin/main` worktree and 1 of 40 on
