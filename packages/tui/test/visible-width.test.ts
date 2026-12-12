@@ -22,6 +22,8 @@ describe("visibleWidth", () => {
 	it("treats unterminated escape sequences as zero-width control characters", () => {
 		assert.strictEqual(visibleWidth("\x1b[31"), 3);
 		assert.strictEqual(visibleWidth("a\x1b"), 1);
+		// An unterminated CSI before an OSC 8 mailto link must not scan past ESC into "mailto:".
+		assert.strictEqual(visibleWidth("\x1b[38;2;243;139;\x1b]8;;mailto:a@b.com\x1b\\a@b.com\x1b]8;;\x1b\\"), 21);
 	});
 });
 
