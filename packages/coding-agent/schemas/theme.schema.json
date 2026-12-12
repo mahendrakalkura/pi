@@ -203,6 +203,14 @@
           "$ref": "#/$defs/ColorValue",
           "description": "Markdown heading text"
         },
+        "mdBold": {
+          "$ref": "#/$defs/ColorValue",
+          "description": "Markdown bold text (falls back to text when omitted)"
+        },
+        "mdItalic": {
+          "$ref": "#/$defs/ColorValue",
+          "description": "Markdown italic text (falls back to text when omitted)"
+        },
         "mdLink": {
           "$ref": "#/$defs/ColorValue",
           "description": "Markdown link text"
