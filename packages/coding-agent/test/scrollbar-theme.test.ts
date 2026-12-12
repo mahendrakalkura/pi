@@ -34,6 +34,8 @@ describe("fullscreen theme colors", () => {
 	it.each([
 		["scrollbarTrack", "muted"],
 		["scrollbarThumb", "text"],
+		["mdBold", "text"],
+		["mdItalic", "text"],
 	] as const)("falls back to %s when omitted", (token, fallback) => {
 		const themeJson = loadDarkTheme();
 		themeJson.name = `missing-${token}-theme`;
@@ -41,6 +43,17 @@ describe("fullscreen theme colors", () => {
 
 		const loadedTheme = loadThemeFromPath(writeTheme(themeJson), "truecolor");
 		expect(loadedTheme.getFgAnsi(token)).toBe(loadedTheme.getFgAnsi(fallback));
+	});
+
+	it("uses explicitly configured markdown bold and italic colors", () => {
+		const themeJson = loadDarkTheme();
+		themeJson.name = "custom-md-emphasis-theme";
+		themeJson.colors.mdBold = "#f38ba8";
+		themeJson.colors.mdItalic = "#cba6f7";
+
+		const loadedTheme = loadThemeFromPath(writeTheme(themeJson), "truecolor");
+		expect(loadedTheme.getFgAnsi("mdBold")).toBe("\x1b[38;2;243;139;168m");
+		expect(loadedTheme.getFgAnsi("mdItalic")).toBe("\x1b[38;2;203;166;247m");
 	});
 
 	it("uses explicitly configured scrollbar colors", () => {
