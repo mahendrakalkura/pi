@@ -297,6 +297,9 @@ packages/coding-agent/dist/pi --version
 git push --force-with-lease fork mahendra
 #    The fetch above brings upstream's release tags but nothing pushes them to fork, and fork's Publish Model Catalog
 #    workflow fails with "not a valid object name: v<version>" when the latest release tag is missing there.
+#    `fetch.pruneTags` is on in this checkout, so the `fork` half of step 1's fetch deletes every upstream tag fork
+#    lacks, a new release tag included (v1.10.0 on 2026-12-12). Fetch `origin` alone again to restore it.
+git fetch origin
 git push fork --tags
 ```
 
