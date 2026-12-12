@@ -664,6 +664,8 @@ export interface MarkdownTheme {
 	listBullet: (text: string) => string;
 	bold: (text: string) => string;
 	italic: (text: string) => string;
+	strong?: (text: string) => string;
+	em?: (text: string) => string;
 	strikethrough: (text: string) => string;
 	underline: (text: string) => string;
 	/** Highlighted lines of a code block. A Markdown component reuses the result for the same code until invalidate(). */
@@ -1422,13 +1424,13 @@ export class Markdown implements Component {
 
 				case "strong": {
 					const boldContent = this.renderInlineTokens(token.tokens || [], resolvedStyleContext);
-					result += this.theme.bold(boldContent) + stylePrefix;
+					result += (this.theme.strong ?? this.theme.bold)(boldContent) + stylePrefix;
 					break;
 				}
 
 				case "em": {
 					const italicContent = this.renderInlineTokens(token.tokens || [], resolvedStyleContext);
-					result += this.theme.italic(italicContent) + stylePrefix;
+					result += (this.theme.em ?? this.theme.italic)(italicContent) + stylePrefix;
 					break;
 				}
 

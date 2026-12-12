@@ -2098,6 +2098,28 @@ bar`,
 			);
 			assert.ok(!rawPlain.join("").includes("(https://example.com)"), "URL should not appear twice");
 		});
+
+		it("should style bold and italic autolinked emails with strong/em without corrupting OSC 8", () => {
+			setCapabilities({ images: null, trueColor: true, hyperlinks: true });
+			const theme = {
+				...defaultMarkdownTheme,
+				strong: (text: string) => `\x1b[38;2;243;139;168m\x1b[1m${text}\x1b[22m\x1b[39m`,
+				em: (text: string) => `\x1b[38;2;203;166;247m\x1b[3m${text}\x1b[23m\x1b[39m`,
+			};
+			const markdown = new Markdown(
+				"The pixel for **chasto81@yahoo.com** and *test@example.com* loaded at **19:24:03 IST**.",
+				0,
+				0,
+				theme,
+			);
+			const lines = markdown.render(120);
+			const joined = lines.join("\n");
+
+			assert.ok(joined.includes("\x1b]8;;mailto:chasto81@yahoo.com\x1b\\"));
+			assert.ok(joined.includes("\x1b]8;;mailto:test@example.com\x1b\\"));
+			assert.ok(!joined.includes("168mchasto81@yahoo.com"));
+			assert.ok(!joined.includes("247mtest@example.com"));
+		});
 	});
 
 	describe("HTML-like tags in text", () => {

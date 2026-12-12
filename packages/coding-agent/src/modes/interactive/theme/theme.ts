@@ -1087,6 +1087,14 @@ export function getMarkdownTheme(): MarkdownTheme {
 		listBullet: (text: string) => theme.fg("mdListBullet", text),
 		bold: (text: string) => theme.bold(text),
 		italic: (text: string) => theme.italic(text),
+		strong: (text: string) => {
+			const bold = theme.bold(text);
+			return theme.getFgAnsi("mdBold") === theme.getFgAnsi("text") ? bold : theme.fg("mdBold", bold);
+		},
+		em: (text: string) => {
+			const italic = theme.italic(text);
+			return theme.getFgAnsi("mdItalic") === theme.getFgAnsi("text") ? italic : theme.fg("mdItalic", italic);
+		},
 		underline: (text: string) => theme.underline(text),
 		strikethrough: (text: string) => theme.strikethrough(text),
 		highlightCode,
