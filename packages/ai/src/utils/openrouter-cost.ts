@@ -21,9 +21,19 @@ function isValidCost(value: unknown): value is number {
 	return typeof value === "number" && Number.isFinite(value) && value >= 0;
 }
 
-/** OpenRouter by provider ID, which survives baseUrl overrides, or by host, which covers regional endpoints. */
+/** Hugging Face's router, which serves language models through OpenRouter and passes its accounting through unchanged. */
+const HUGGING_FACE_ROUTER_HOST = "router.huggingface.co";
+
+/**
+ * OpenRouter by provider ID, which survives baseUrl overrides, or by host, which covers regional endpoints and
+ * Hugging Face's router.
+ */
 export function isOpenRouterModel(model: { provider: string; baseUrl: string }): boolean {
-	return model.provider === "openrouter" || model.baseUrl.includes("openrouter.ai");
+	return (
+		model.provider === "openrouter" ||
+		model.baseUrl.includes("openrouter.ai") ||
+		model.baseUrl.includes(HUGGING_FACE_ROUTER_HOST)
+	);
 }
 
 /** Replace the catalog total with OpenRouter's billed cost when the response contains complete, valid accounting. */
