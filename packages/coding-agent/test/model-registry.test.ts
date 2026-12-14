@@ -1075,6 +1075,65 @@ describe("ModelRegistry", () => {
 			expect(sonnet?.cost.output).toBeGreaterThan(0);
 		});
 
+		test("custom models and model overrides carry a cost schedule", async () => {
+			const schedule = [
+				{
+					windows: { timeZone: "UTC", days: ["mon", "fri"], hours: [{ start: 1, end: 4 }] },
+					input: 0.3,
+					output: 1.2,
+					cacheRead: 0.006,
+					cacheWrite: 0,
+				},
+				{ until: "2027-01-01T00:00:00+08:00", input: 0.417, output: 1.2505, cacheRead: 0.021, cacheWrite: 0 },
+			];
+			const custom = providerConfig("https://custom.example.com/v1", [{ id: "flash" }], "openai-completions");
+			writeRawModelsJson({
+				custom: {
+					...custom,
+					compat: { billedCost: "new-api" },
+					models: custom.models!.map((model) => ({ ...model, cost: { ...model.cost, schedule } })),
+				},
+				openrouter: { modelOverrides: { "anthropic/claude-sonnet-4.5": { cost: { schedule } } } },
+			});
+
+			const registry = await createModelRegistry(authStorage, modelsJsonPath);
+			expect(registry.getError()).toBeUndefined();
+			const flash = getModelsForProvider(registry, "custom")[0] as Model<"openai-completions"> | undefined;
+			expect(flash?.cost.schedule).toEqual(schedule);
+			expect(flash?.compat?.billedCost).toBe("new-api");
+			const sonnet = getModelsForProvider(registry, "openrouter").find(
+				(m) => m.id === "anthropic/claude-sonnet-4.5",
+			);
+			expect(sonnet?.cost.schedule).toEqual(schedule);
+			expect(sonnet?.cost.output).toBeGreaterThan(0);
+		});
+
+		test("rejects a cost schedule with an unknown weekday or an undated cutoff", async () => {
+			const custom = providerConfig("https://custom.example.com/v1", [{ id: "flash" }], "openai-completions");
+			const rates = { input: 1, output: 1, cacheRead: 0, cacheWrite: 0 };
+			writeRawModelsJson({
+				custom: {
+					...custom,
+					models: custom.models!.map((model) => ({
+						...model,
+						cost: {
+							...model.cost,
+							schedule: [
+								{ windows: { timeZone: "UTC", days: ["monday"], hours: [{ start: 1, end: 4 }] }, ...rates },
+								{ until: "2026-12-31", ...rates },
+							],
+						},
+					})),
+				},
+			});
+
+			const registry = await createModelRegistry(authStorage, modelsJsonPath);
+			expect(registry.getError()).toContain(
+				"cost.schedule.0.windows.days.0: must be equal to one of the allowed values",
+			);
+			expect(registry.getError()).toContain('cost.schedule.1.until: must match format "date-time"');
+		});
+
 		test("model override can add headers at request time", async () => {
 			writeRawModelsJson({
 				openrouter: {

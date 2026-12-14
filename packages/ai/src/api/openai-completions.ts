@@ -40,6 +40,7 @@ import { AssistantMessageEventStream } from "../utils/event-stream.ts";
 import { shortHash } from "../utils/hash.ts";
 import { headersToRecord } from "../utils/headers.ts";
 import { type ClientIdentity, getIdentityHeaders } from "../utils/identity.ts";
+import { applyNewApiBilledCost, NEW_API_REQUEST_ID_HEADER } from "../utils/new-api-cost.ts";
 import {
 	applyOpenRouterReportedCost,
 	isOpenRouterModel,
@@ -169,6 +170,7 @@ type ResolvedOpenAICompletionsCompat = Omit<
 	| "supportsMidConvoSystemMessages"
 	| "supportsMidConvoToolAdditions"
 	| "vllmPriority"
+	| "billedCost"
 > & {
 	cacheControlFormat?: OpenAICompletionsCompat["cacheControlFormat"];
 	promptCacheKeyMode?: OpenAICompletionsCompat["promptCacheKeyMode"];
@@ -177,6 +179,7 @@ type ResolvedOpenAICompletionsCompat = Omit<
 	supportsMidConvoSystemMessages?: OpenAICompletionsCompat["supportsMidConvoSystemMessages"];
 	supportsMidConvoToolAdditions?: OpenAICompletionsCompat["supportsMidConvoToolAdditions"];
 	vllmPriority?: OpenAICompletionsCompat["vllmPriority"];
+	billedCost?: OpenAICompletionsCompat["billedCost"];
 };
 
 type ResolvedChatTemplateKwargValue = string | number | boolean | null;
@@ -624,6 +627,17 @@ export const stream: StreamFunction<"openai-completions", OpenAICompletionsOptio
 			}
 			if ((compat.supportsFinishReason && !hasFinishReason) || output.stopReason === "pending") {
 				throw new Error("Stream ended without finish_reason");
+			}
+			const billedRequestId =
+				compat.billedCost === "new-api" ? response.headers.get(NEW_API_REQUEST_ID_HEADER) : null;
+			if (billedRequestId) {
+				await applyNewApiBilledCost(output.usage, {
+					baseUrl: model.baseUrl,
+					apiKey,
+					requestId: billedRequestId,
+					fetch: options?.fetch ?? globalThis.fetch,
+					signal: options?.signal,
+				});
 			}
 
 			stream.push({ type: "done", reason: output.stopReason, message: output });
@@ -1687,5 +1701,6 @@ function getCompat(model: Model<"openai-completions">): ResolvedOpenAICompletion
 		supportsLongCacheRetention: model.compat.supportsLongCacheRetention ?? detected.supportsLongCacheRetention,
 		promptCacheKeyMode: model.compat.promptCacheKeyMode,
 		vllmPriority: model.compat.vllmPriority,
+		billedCost: model.compat.billedCost,
 	};
 }
