@@ -62,6 +62,7 @@ Each `models` entry adds a model to the provider. An entry whose `id` matches an
 | `cost.schedule[].windows.hours` | `object[]` |  | Required. Hour ranges on each listed day, such as { start: 9, end: 12 } for 09:00 to 11:59. |
 | `cost.schedule[].windows.hours[].start` | integer |  | Required. First hour, inclusive. |
 | `cost.schedule[].windows.hours[].end` | integer |  | Required. Hour the window closes, exclusive. |
+| `cost.schedule[].windows.excludeDates` | `string[]` |  | Dates, as YYYY-MM-DD in the time zone, on which the hours do not apply, such as public holidays. |
 | `promptCache` | object |  | Best-effort prompt cache lifetime in seconds for the short and long retention tiers. Pi warms only tiers with a known lifetime. |
 | `contextWindow` | number | `128000` | Context window in tokens. |
 | `maxTokens` | number | `16384` | Maximum output tokens. |
@@ -106,6 +107,7 @@ Each `modelOverrides` key is the ID of a built-in or extension model. Unknown ID
 | `cost.schedule[].windows.hours` | `object[]` |  | Required. Hour ranges on each listed day, such as { start: 9, end: 12 } for 09:00 to 11:59. |
 | `cost.schedule[].windows.hours[].start` | integer |  | Required. First hour, inclusive. |
 | `cost.schedule[].windows.hours[].end` | integer |  | Required. Hour the window closes, exclusive. |
+| `cost.schedule[].windows.excludeDates` | `string[]` |  | Dates, as YYYY-MM-DD in the time zone, on which the hours do not apply, such as public holidays. |
 | `promptCache` | object |  | Best-effort prompt cache lifetime in seconds for the short and long retention tiers. Pi warms only tiers with a known lifetime. |
 | `contextWindow` | number |  | Context window in tokens. |
 | `maxTokens` | number |  | Maximum output tokens. |

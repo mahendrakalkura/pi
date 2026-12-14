@@ -77,6 +77,12 @@ export const ModelCostWindowsSchema = object(
 			}),
 			{ description: "Hour ranges on each listed day, such as { start: 9, end: 12 } for 09:00 to 11:59." },
 		),
+		excludeDates: opt(
+			arr(str({ format: "date" }), {
+				description:
+					"Dates, as YYYY-MM-DD in the time zone, on which the hours do not apply, such as public holidays.",
+			}),
+		),
 	},
 	{ description: "Weekly windows, such as peak hours, read in a named time zone." },
 );

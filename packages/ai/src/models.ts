@@ -1298,6 +1298,9 @@ function inCostWindows(windows: ModelCostWindows, at: number): boolean {
 		format = new Intl.DateTimeFormat(COST_WINDOW_LOCALE, {
 			timeZone: windows.timeZone,
 			weekday: "short",
+			year: "numeric",
+			month: "2-digit",
+			day: "2-digit",
 			hour: "numeric",
 			hourCycle: "h23",
 		});
@@ -1305,11 +1308,18 @@ function inCostWindows(windows: ModelCostWindows, at: number): boolean {
 	}
 	let weekday = "";
 	let hour = -1;
+	let year = "";
+	let month = "";
+	let date = "";
 	for (const part of format.formatToParts(at)) {
 		if (part.type === "weekday") weekday = part.value.toLowerCase();
 		if (part.type === "hour") hour = Number(part.value);
+		if (part.type === "year") year = part.value;
+		if (part.type === "month") month = part.value;
+		if (part.type === "day") date = part.value;
 	}
 	if (!windows.days.some((day) => day === weekday)) return false;
+	if (windows.excludeDates?.includes(`${year}-${month}-${date}`)) return false;
 	return windows.hours.some((range) => hour >= range.start && hour < range.end);
 }
 

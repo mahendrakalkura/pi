@@ -368,6 +368,14 @@
                                       ]
                                     },
                                     "description": "Hour ranges on each listed day, such as { start: 9, end: 12 } for 09:00 to 11:59."
+                                  },
+                                  "excludeDates": {
+                                    "type": "array",
+                                    "items": {
+                                      "type": "string",
+                                      "format": "date"
+                                    },
+                                    "description": "Dates, as YYYY-MM-DD in the time zone, on which the hours do not apply, such as public holidays."
                                   }
                                 },
                                 "required": [
@@ -617,6 +625,14 @@
                       ]
                     },
                     "description": "Hour ranges on each listed day, such as { start: 9, end: 12 } for 09:00 to 11:59."
+                  },
+                  "excludeDates": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "format": "date"
+                    },
+                    "description": "Dates, as YYYY-MM-DD in the time zone, on which the hours do not apply, such as public holidays."
                   }
                 },
                 "required": [

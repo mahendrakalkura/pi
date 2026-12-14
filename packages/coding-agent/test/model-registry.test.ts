@@ -1078,7 +1078,12 @@ describe("ModelRegistry", () => {
 		test("custom models and model overrides carry a cost schedule", async () => {
 			const schedule = [
 				{
-					windows: { timeZone: "UTC", days: ["mon", "fri"], hours: [{ start: 1, end: 4 }] },
+					windows: {
+						timeZone: "UTC",
+						days: ["mon", "fri"],
+						hours: [{ start: 1, end: 4 }],
+						excludeDates: ["2027-01-01"],
+					},
 					input: 0.3,
 					output: 1.2,
 					cacheRead: 0.006,
@@ -1108,7 +1113,7 @@ describe("ModelRegistry", () => {
 			expect(sonnet?.cost.output).toBeGreaterThan(0);
 		});
 
-		test("rejects a cost schedule with an unknown weekday or an undated cutoff", async () => {
+		test("rejects a cost schedule with an unknown weekday, an undated cutoff, or a malformed excluded date", async () => {
 			const custom = providerConfig("https://custom.example.com/v1", [{ id: "flash" }], "openai-completions");
 			const rates = { input: 1, output: 1, cacheRead: 0, cacheWrite: 0 };
 			writeRawModelsJson({
@@ -1121,6 +1126,15 @@ describe("ModelRegistry", () => {
 							schedule: [
 								{ windows: { timeZone: "UTC", days: ["monday"], hours: [{ start: 1, end: 4 }] }, ...rates },
 								{ until: "2026-12-31", ...rates },
+								{
+									windows: {
+										timeZone: "UTC",
+										days: ["mon"],
+										hours: [{ start: 1, end: 4 }],
+										excludeDates: ["2027/01/01"],
+									},
+									...rates,
+								},
 							],
 						},
 					})),
@@ -1132,6 +1146,7 @@ describe("ModelRegistry", () => {
 				"cost.schedule.0.windows.days.0: must be equal to one of the allowed values",
 			);
 			expect(registry.getError()).toContain('cost.schedule.1.until: must match format "date-time"');
+			expect(registry.getError()).toContain('cost.schedule.2.windows.excludeDates.0: must match format "date"');
 		});
 
 		test("model override can add headers at request time", async () => {

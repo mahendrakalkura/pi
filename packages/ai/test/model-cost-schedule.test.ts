@@ -153,6 +153,42 @@ describe("calculateCost schedule", () => {
 		expect(rates(kiritimati, "2026-12-18T20:00:00Z")).toEqual(DEEPSEEK_BASE);
 	});
 
+	it("uses the base rates inside the hours on an excluded date", () => {
+		const holidays = testModel({
+			...deepseek.cost,
+			schedule: [
+				{
+					...deepseek.cost.schedule![0]!,
+					windows: { ...deepseek.cost.schedule![0]!.windows!, excludeDates: ["2027-01-01", "2027-10-01"] },
+				},
+			],
+		});
+		// 2027-01-01 and 2027-10-01 are Fridays, 2026-12-31 a Thursday and 2027-01-04 a Monday.
+		expect(rates(holidays, "2027-01-01T02:00:00Z")).toEqual(DEEPSEEK_BASE);
+		expect(rates(holidays, "2027-10-01T07:00:00Z")).toEqual(DEEPSEEK_BASE);
+		expect(rates(holidays, "2026-12-31T02:00:00Z")).toEqual(DEEPSEEK_PEAK);
+		expect(rates(holidays, "2027-01-04T02:00:00Z")).toEqual(DEEPSEEK_PEAK);
+	});
+
+	it("reads excluded dates in the window's time zone", () => {
+		const kiritimati = testModel({
+			...tencent.cost,
+			schedule: [
+				{
+					...tencent.cost.schedule![0]!,
+					windows: {
+						...tencent.cost.schedule![0]!.windows!,
+						timeZone: "Pacific/Kiritimati",
+						excludeDates: ["2026-12-14"],
+					},
+				},
+			],
+		});
+		// Sunday 2026-12-13 20:00 UTC is Monday 2026-12-14 10:00 at UTC+14, Monday 20:00 UTC is Tuesday 10:00.
+		expect(rates(kiritimati, "2026-12-13T20:00:00Z")).toEqual(DEEPSEEK_BASE);
+		expect(rates(kiritimati, "2026-12-14T20:00:00Z")).toEqual(DEEPSEEK_PEAK);
+	});
+
 	it("keeps the same windows in summer and winter in zones without daylight saving time", () => {
 		// 2027-07-05 is a Monday.
 		expect(rates(deepseek, "2027-07-05T01:00:00Z")).toEqual(DEEPSEEK_PEAK);
