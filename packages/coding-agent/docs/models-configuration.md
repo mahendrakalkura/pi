@@ -67,6 +67,7 @@ The provider `api` applies to chat models. Image and decision models set `api` t
 | `cost.schedule[].windows.hours` | `object[]` |  | Required. Hour ranges on each listed day, such as { start: 9, end: 12 } for 09:00 to 11:59. |
 | `cost.schedule[].windows.hours[].start` | integer |  | Required. First hour, inclusive. |
 | `cost.schedule[].windows.hours[].end` | integer |  | Required. Hour the window closes, exclusive. |
+| `cost.schedule[].windows.excludeDates` | `string[]` |  | Dates, as YYYY-MM-DD in the time zone, on which the hours do not apply, such as public holidays. |
 | `headers` | object |  | Request headers. Values resolve like apiKey. |
 | `reasoning` | boolean | `false` | Whether the model supports thinking. |
 | `thinkingLevelMap` | object |  | Provider value sent for each thinking level. A string is sent to the provider; null hides the level. Levels left out use the provider's default value for off through high; xhigh and max are opt-in and only offered when mapped to a string. |
@@ -113,6 +114,7 @@ The provider `api` applies to chat models. Image and decision models set `api` t
 | `cost.schedule[].windows.hours` | `object[]` |  | Required. Hour ranges on each listed day, such as { start: 9, end: 12 } for 09:00 to 11:59. |
 | `cost.schedule[].windows.hours[].start` | integer |  | Required. First hour, inclusive. |
 | `cost.schedule[].windows.hours[].end` | integer |  | Required. Hour the window closes, exclusive. |
+| `cost.schedule[].windows.excludeDates` | `string[]` |  | Dates, as YYYY-MM-DD in the time zone, on which the hours do not apply, such as public holidays. |
 | `headers` | object |  | Request headers. Values resolve like apiKey. |
 | `output` | `("text" \| "image")[]` | `["image"]` | Output modalities. Must include "image"; "text" means the model can also return text. |
 
@@ -152,6 +154,7 @@ The provider `api` applies to chat models. Image and decision models set `api` t
 | `cost.schedule[].windows.hours` | `object[]` |  | Required. Hour ranges on each listed day, such as { start: 9, end: 12 } for 09:00 to 11:59. |
 | `cost.schedule[].windows.hours[].start` | integer |  | Required. First hour, inclusive. |
 | `cost.schedule[].windows.hours[].end` | integer |  | Required. Hour the window closes, exclusive. |
+| `cost.schedule[].windows.excludeDates` | `string[]` |  | Dates, as YYYY-MM-DD in the time zone, on which the hours do not apply, such as public holidays. |
 | `headers` | object |  | Request headers. Values resolve like apiKey. |
 | `contextWindow` | number |  | Required. Context window in tokens. |
 | `compat` | [object](#typesafe-system-one) |  | Compatibility settings for System One classifier APIs. |
@@ -192,6 +195,7 @@ Each `modelOverrides` key is the ID of a built-in or extension chat model. Unkno
 | `cost.schedule[].windows.hours` | `object[]` |  | Required. Hour ranges on each listed day, such as { start: 9, end: 12 } for 09:00 to 11:59. |
 | `cost.schedule[].windows.hours[].start` | integer |  | Required. First hour, inclusive. |
 | `cost.schedule[].windows.hours[].end` | integer |  | Required. Hour the window closes, exclusive. |
+| `cost.schedule[].windows.excludeDates` | `string[]` |  | Dates, as YYYY-MM-DD in the time zone, on which the hours do not apply, such as public holidays. |
 | `promptCache` | object |  | Best-effort prompt cache lifetime in seconds for the short and long retention tiers. Pi warms only tiers with a known lifetime. |
 | `contextWindow` | number |  | Context window in tokens. |
 | `maxTokens` | number |  | Maximum output tokens. |
@@ -234,6 +238,7 @@ Each `imageModelOverrides` key is the ID of an image model.
 | `cost.schedule[].windows.hours` | `object[]` |  | Required. Hour ranges on each listed day, such as { start: 9, end: 12 } for 09:00 to 11:59. |
 | `cost.schedule[].windows.hours[].start` | integer |  | Required. First hour, inclusive. |
 | `cost.schedule[].windows.hours[].end` | integer |  | Required. Hour the window closes, exclusive. |
+| `cost.schedule[].windows.excludeDates` | `string[]` |  | Dates, as YYYY-MM-DD in the time zone, on which the hours do not apply, such as public holidays. |
 | `headers` | object |  | Request headers. Values resolve like apiKey. |
 | `output` | `("text" \| "image")[]` |  | Output modalities. Must include "image"; "text" means the model can also return text. |
 
@@ -271,6 +276,7 @@ Each `classifierModelOverrides` key is the ID of a decision model.
 | `cost.schedule[].windows.hours` | `object[]` |  | Required. Hour ranges on each listed day, such as { start: 9, end: 12 } for 09:00 to 11:59. |
 | `cost.schedule[].windows.hours[].start` | integer |  | Required. First hour, inclusive. |
 | `cost.schedule[].windows.hours[].end` | integer |  | Required. Hour the window closes, exclusive. |
+| `cost.schedule[].windows.excludeDates` | `string[]` |  | Dates, as YYYY-MM-DD in the time zone, on which the hours do not apply, such as public holidays. |
 | `headers` | object |  | Request headers. Values resolve like apiKey. |
 | `contextWindow` | number |  | Context window in tokens. |
 | `compat` | [object](#typesafe-system-one) |  | Compatibility settings for System One classifier APIs. |
