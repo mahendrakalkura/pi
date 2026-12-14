@@ -365,6 +365,12 @@ const OpenAICompletionsCompatProperties = {
 				"vLLM scheduler priority sent as the top-level priority request field. Lower values are handled earlier and the server default is 0. Only meaningful with --scheduling-policy priority. Off by default and not set on the generated catalog.",
 		}),
 	),
+	billedCost: opt(
+		stringLiteral("new-api", {
+			description:
+				'Read the billed cost of each request from the gateway after the stream ends. "new-api" looks up the x-api-request-id response header in the new-api token log (/api/log/token) and converts its quota with quota_per_unit from /api/status. Keeps the catalog cost when the lookup fails. Off by default.',
+		}),
+	),
 };
 
 export const OpenAICompletionsCompatSchema = openObject(OpenAICompletionsCompatProperties, {

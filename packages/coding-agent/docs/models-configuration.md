@@ -168,6 +168,7 @@ See [Describe model input and caching](models.md#describe-model-input-and-cachin
 | `promptCacheKeyMode` | `"auto" \| "enabled" \| "disabled"` |  | Controls the prompt_cache_key request field. auto sends it to api.openai.com, or with long cache retention when supportsLongCacheRetention is true; enabled sends it whenever caching is active, for compatible proxies; disabled never sends it. Default: auto. |
 | `supportsLongCacheRetention` | boolean |  | Whether the provider supports long prompt cache retention (prompt_cache_retention: "24h" or Anthropic-style cache_control.ttl: "1h", depending on format). Default: auto-detected from provider and URL. |
 | `vllmPriority` | number |  | vLLM scheduler priority sent as the top-level priority request field. Lower values are handled earlier and the server default is 0. Only meaningful with --scheduling-policy priority. Off by default and not set on the generated catalog. |
+| `billedCost` | `"new-api"` |  | Read the billed cost of each request from the gateway after the stream ends. "new-api" looks up the x-api-request-id response header in the new-api token log (/api/log/token) and converts its quota with quota_per_unit from /api/status. Keeps the catalog cost when the lookup fails. Off by default. |
 
 ### `openai-responses`
 
