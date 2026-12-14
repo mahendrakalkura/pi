@@ -19,6 +19,11 @@ describe("isOpenRouterModel", () => {
 		expect(isOpenRouterModel({ provider: "openrouter-work", baseUrl: "https://openrouter.ai/api/v1" })).toBe(true);
 		expect(isOpenRouterModel({ provider: "custom", baseUrl: "https://example.com/v1" })).toBe(false);
 	});
+
+	it("recognizes Hugging Face's router, which passes OpenRouter's accounting through", () => {
+		expect(isOpenRouterModel({ provider: "nr-huggingface", baseUrl: "https://router.huggingface.co/v1" })).toBe(true);
+		expect(isOpenRouterModel({ provider: "huggingface", baseUrl: "https://huggingface.co/api" })).toBe(false);
+	});
 });
 
 describe("applyOpenRouterReportedCost", () => {
