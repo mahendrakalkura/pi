@@ -272,7 +272,7 @@ export const stream: StreamFunction<"google-vertex", GoogleVertexOptions> = (
 							total: 0,
 						},
 					};
-					calculateCost(model, output.usage);
+					calculateCost(model, output.usage, output.timestamp);
 				}
 			}
 

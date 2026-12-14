@@ -602,7 +602,7 @@ async function consumeChatStream(
 			output.usage.totalTokens =
 				chunk.usage.total_tokens ||
 				output.usage.input + output.usage.output + output.usage.cacheRead + output.usage.cacheWrite;
-			calculateCost(model, output.usage);
+			calculateCost(model, output.usage, output.timestamp);
 		}
 
 		const choice = chunk.choices[0];

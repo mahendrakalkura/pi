@@ -42,7 +42,9 @@ import type {
 	ImagesContext,
 	ImagesOptions,
 	Model,
+	ModelCost,
 	ModelCostRates,
+	ModelCostWindows,
 	ModelThinkingLevel,
 	ModelType,
 	ModelTypeMap,
@@ -1287,9 +1289,45 @@ export function hasApi<TApi extends Api>(model: AnyModel, api: TApi): model is M
 	return isModelType(model, "chat") && model.api === api;
 }
 
-export function calculateCost(model: AnyModel, usage: Usage): Usage["cost"] {
+const COST_WINDOW_LOCALE = "en-US";
+const costWindowFormats = new Map<string, Intl.DateTimeFormat>();
+
+function inCostWindows(windows: ModelCostWindows, at: number): boolean {
+	let format = costWindowFormats.get(windows.timeZone);
+	if (!format) {
+		format = new Intl.DateTimeFormat(COST_WINDOW_LOCALE, {
+			timeZone: windows.timeZone,
+			weekday: "short",
+			hour: "numeric",
+			hourCycle: "h23",
+		});
+		costWindowFormats.set(windows.timeZone, format);
+	}
+	let weekday = "";
+	let hour = -1;
+	for (const part of format.formatToParts(at)) {
+		if (part.type === "weekday") weekday = part.value.toLowerCase();
+		if (part.type === "hour") hour = Number(part.value);
+	}
+	if (!windows.days.some((day) => day === weekday)) return false;
+	return windows.hours.some((range) => hour >= range.start && hour < range.end);
+}
+
+/** The schedule entry in effect at `at`, else the base rates. */
+function scheduledRates(cost: ModelCost, at: number): ModelCostRates {
+	for (const entry of cost.schedule ?? []) {
+		if (entry.from !== undefined && at < Date.parse(entry.from)) continue;
+		if (entry.until !== undefined && at >= Date.parse(entry.until)) continue;
+		if (entry.windows && !inCostWindows(entry.windows, at)) continue;
+		return entry;
+	}
+	return cost;
+}
+
+/** Prices `usage` with the model's rates in effect at `requestedAt`, the request start in epoch milliseconds. */
+export function calculateCost(model: AnyModel, usage: Usage, requestedAt: number = Date.now()): Usage["cost"] {
 	const inputTokens = usage.input + usage.cacheRead + usage.cacheWrite;
-	let rates: ModelCostRates = model.cost;
+	let rates: ModelCostRates = scheduledRates(model.cost, requestedAt);
 	let matchedThreshold = -1;
 	for (const tier of model.cost.tiers ?? []) {
 		if (inputTokens > tier.inputTokensAbove && tier.inputTokensAbove > matchedThreshold) {

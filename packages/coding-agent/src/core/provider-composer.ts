@@ -220,6 +220,7 @@ function applyModelOverride(model: Model<Api>, override: ModelsJsonModelOverride
 					cacheWrite: override.cost.cacheWrite ?? model.cost.cacheWrite,
 					imageOutput: override.cost.imageOutput ?? model.cost.imageOutput,
 					tiers: override.cost.tiers ?? model.cost.tiers,
+					schedule: override.cost.schedule ?? model.cost.schedule,
 				}
 			: model.cost,
 		promptCache: override.promptCache ? { ...model.promptCache, ...override.promptCache } : model.promptCache,

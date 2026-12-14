@@ -874,7 +874,7 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 					// Anthropic doesn't provide total_tokens, compute from components
 					output.usage.totalTokens =
 						output.usage.input + output.usage.output + output.usage.cacheRead + output.usage.cacheWrite;
-					calculateCost(usageModel, output.usage);
+					calculateCost(usageModel, output.usage, output.timestamp);
 				} else if (event.type === "content_block_start") {
 					if (event.content_block.type === "fallback") {
 						if (output.content.length > 0) {
@@ -1027,7 +1027,7 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 					// Anthropic doesn't provide total_tokens, compute from components
 					output.usage.totalTokens =
 						output.usage.input + output.usage.output + output.usage.cacheRead + output.usage.cacheWrite;
-					calculateCost(usageModel, output.usage);
+					calculateCost(usageModel, output.usage, output.timestamp);
 					if (isOpenRouterModel(model) && event.usage) {
 						// OpenRouter adds billing fields to streamed message_delta usage at runtime,
 						// although its OpenAPI schema and the Anthropic SDK do not type those fields.

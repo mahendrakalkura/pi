@@ -49,6 +49,19 @@ Each `models` entry adds a model to the provider. An entry whose `id` matches an
 | `cost.tiers[].output` | number |  | Required. Output cost in USD per million tokens. |
 | `cost.tiers[].cacheRead` | number |  | Required. Cache-read cost in USD per million tokens. |
 | `cost.tiers[].cacheWrite` | number |  | Required. Cache-write cost in USD per million tokens. |
+| `cost.schedule` | `object[]` |  | Time-based rates. The first entry whose from, until, and windows all hold at the request start replaces the base rates for that request. A matching tier still takes precedence. |
+| `cost.schedule[].input` | number |  | Required. Input cost in USD per million tokens. |
+| `cost.schedule[].output` | number |  | Required. Output cost in USD per million tokens. |
+| `cost.schedule[].cacheRead` | number |  | Required. Cache-read cost in USD per million tokens. |
+| `cost.schedule[].cacheWrite` | number |  | Required. Cache-write cost in USD per million tokens. |
+| `cost.schedule[].from` | string |  | Requests started at or after this RFC 3339 date-time with offset use these rates. |
+| `cost.schedule[].until` | string |  | Requests started before this RFC 3339 date-time with offset use these rates. |
+| `cost.schedule[].windows` | object |  | Weekly windows, such as peak hours, read in a named time zone. |
+| `cost.schedule[].windows.timeZone` | string |  | Required. IANA time zone the days and hours are read in, such as UTC or Asia/Shanghai. |
+| `cost.schedule[].windows.days` | `("sun" \| "mon" \| "tue" \| "wed" \| "thu" \| "fri" \| "sat")[]` |  | Required. Weekdays the hours apply on. |
+| `cost.schedule[].windows.hours` | `object[]` |  | Required. Hour ranges on each listed day, such as { start: 9, end: 12 } for 09:00 to 11:59. |
+| `cost.schedule[].windows.hours[].start` | integer |  | Required. First hour, inclusive. |
+| `cost.schedule[].windows.hours[].end` | integer |  | Required. Hour the window closes, exclusive. |
 | `promptCache` | object |  | Best-effort prompt cache lifetime in seconds for the short and long retention tiers. Pi warms only tiers with a known lifetime. |
 | `contextWindow` | number | `128000` | Context window in tokens. |
 | `maxTokens` | number | `16384` | Maximum output tokens. |
@@ -80,6 +93,19 @@ Each `modelOverrides` key is the ID of a built-in or extension model. Unknown ID
 | `cost.tiers[].output` | number |  | Required. Output cost in USD per million tokens. |
 | `cost.tiers[].cacheRead` | number |  | Required. Cache-read cost in USD per million tokens. |
 | `cost.tiers[].cacheWrite` | number |  | Required. Cache-write cost in USD per million tokens. |
+| `cost.schedule` | `object[]` |  | Time-based rates. The first entry whose from, until, and windows all hold at the request start replaces the base rates for that request. A matching tier still takes precedence. |
+| `cost.schedule[].input` | number |  | Required. Input cost in USD per million tokens. |
+| `cost.schedule[].output` | number |  | Required. Output cost in USD per million tokens. |
+| `cost.schedule[].cacheRead` | number |  | Required. Cache-read cost in USD per million tokens. |
+| `cost.schedule[].cacheWrite` | number |  | Required. Cache-write cost in USD per million tokens. |
+| `cost.schedule[].from` | string |  | Requests started at or after this RFC 3339 date-time with offset use these rates. |
+| `cost.schedule[].until` | string |  | Requests started before this RFC 3339 date-time with offset use these rates. |
+| `cost.schedule[].windows` | object |  | Weekly windows, such as peak hours, read in a named time zone. |
+| `cost.schedule[].windows.timeZone` | string |  | Required. IANA time zone the days and hours are read in, such as UTC or Asia/Shanghai. |
+| `cost.schedule[].windows.days` | `("sun" \| "mon" \| "tue" \| "wed" \| "thu" \| "fri" \| "sat")[]` |  | Required. Weekdays the hours apply on. |
+| `cost.schedule[].windows.hours` | `object[]` |  | Required. Hour ranges on each listed day, such as { start: 9, end: 12 } for 09:00 to 11:59. |
+| `cost.schedule[].windows.hours[].start` | integer |  | Required. First hour, inclusive. |
+| `cost.schedule[].windows.hours[].end` | integer |  | Required. Hour the window closes, exclusive. |
 | `promptCache` | object |  | Best-effort prompt cache lifetime in seconds for the short and long retention tiers. Pi warms only tiers with a known lifetime. |
 | `contextWindow` | number |  | Context window in tokens. |
 | `maxTokens` | number |  | Maximum output tokens. |
