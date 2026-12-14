@@ -257,7 +257,7 @@ export const stream: StreamFunction<"google-generative-ai", GoogleOptions> = (
 							total: 0,
 						},
 					};
-					calculateCost(model, output.usage);
+					calculateCost(model, output.usage, output.timestamp);
 				}
 			}
 

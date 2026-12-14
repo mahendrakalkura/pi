@@ -54,6 +54,19 @@ The provider `api` applies to chat models. Image and decision models set `api` t
 | `cost.tiers[].output` | number |  | Required. Output cost in USD per million tokens. |
 | `cost.tiers[].cacheRead` | number |  | Required. Cache-read cost in USD per million tokens. |
 | `cost.tiers[].cacheWrite` | number |  | Required. Cache-write cost in USD per million tokens. |
+| `cost.schedule` | `object[]` |  | Time-based rates. The first entry whose from, until, and windows all hold at the request start replaces the base rates for that request. A matching tier still takes precedence. |
+| `cost.schedule[].input` | number |  | Required. Input cost in USD per million tokens. |
+| `cost.schedule[].output` | number |  | Required. Output cost in USD per million tokens. |
+| `cost.schedule[].cacheRead` | number |  | Required. Cache-read cost in USD per million tokens. |
+| `cost.schedule[].cacheWrite` | number |  | Required. Cache-write cost in USD per million tokens. |
+| `cost.schedule[].from` | string |  | Requests started at or after this RFC 3339 date-time with offset use these rates. |
+| `cost.schedule[].until` | string |  | Requests started before this RFC 3339 date-time with offset use these rates. |
+| `cost.schedule[].windows` | object |  | Weekly windows, such as peak hours, read in a named time zone. |
+| `cost.schedule[].windows.timeZone` | string |  | Required. IANA time zone the days and hours are read in, such as UTC or Asia/Shanghai. |
+| `cost.schedule[].windows.days` | `("sun" \| "mon" \| "tue" \| "wed" \| "thu" \| "fri" \| "sat")[]` |  | Required. Weekdays the hours apply on. |
+| `cost.schedule[].windows.hours` | `object[]` |  | Required. Hour ranges on each listed day, such as { start: 9, end: 12 } for 09:00 to 11:59. |
+| `cost.schedule[].windows.hours[].start` | integer |  | Required. First hour, inclusive. |
+| `cost.schedule[].windows.hours[].end` | integer |  | Required. Hour the window closes, exclusive. |
 | `headers` | object |  | Request headers. Values resolve like apiKey. |
 | `reasoning` | boolean | `false` | Whether the model supports thinking. |
 | `thinkingLevelMap` | object |  | Provider value sent for each thinking level. A string is sent to the provider; null hides the level. Levels left out use the provider's default value for off through high; xhigh and max are opt-in and only offered when mapped to a string. |
@@ -87,6 +100,19 @@ The provider `api` applies to chat models. Image and decision models set `api` t
 | `cost.tiers[].output` | number |  | Required. Output cost in USD per million tokens. |
 | `cost.tiers[].cacheRead` | number |  | Required. Cache-read cost in USD per million tokens. |
 | `cost.tiers[].cacheWrite` | number |  | Required. Cache-write cost in USD per million tokens. |
+| `cost.schedule` | `object[]` |  | Time-based rates. The first entry whose from, until, and windows all hold at the request start replaces the base rates for that request. A matching tier still takes precedence. |
+| `cost.schedule[].input` | number |  | Required. Input cost in USD per million tokens. |
+| `cost.schedule[].output` | number |  | Required. Output cost in USD per million tokens. |
+| `cost.schedule[].cacheRead` | number |  | Required. Cache-read cost in USD per million tokens. |
+| `cost.schedule[].cacheWrite` | number |  | Required. Cache-write cost in USD per million tokens. |
+| `cost.schedule[].from` | string |  | Requests started at or after this RFC 3339 date-time with offset use these rates. |
+| `cost.schedule[].until` | string |  | Requests started before this RFC 3339 date-time with offset use these rates. |
+| `cost.schedule[].windows` | object |  | Weekly windows, such as peak hours, read in a named time zone. |
+| `cost.schedule[].windows.timeZone` | string |  | Required. IANA time zone the days and hours are read in, such as UTC or Asia/Shanghai. |
+| `cost.schedule[].windows.days` | `("sun" \| "mon" \| "tue" \| "wed" \| "thu" \| "fri" \| "sat")[]` |  | Required. Weekdays the hours apply on. |
+| `cost.schedule[].windows.hours` | `object[]` |  | Required. Hour ranges on each listed day, such as { start: 9, end: 12 } for 09:00 to 11:59. |
+| `cost.schedule[].windows.hours[].start` | integer |  | Required. First hour, inclusive. |
+| `cost.schedule[].windows.hours[].end` | integer |  | Required. Hour the window closes, exclusive. |
 | `headers` | object |  | Request headers. Values resolve like apiKey. |
 | `output` | `("text" \| "image")[]` | `["image"]` | Output modalities. Must include "image"; "text" means the model can also return text. |
 
@@ -113,6 +139,19 @@ The provider `api` applies to chat models. Image and decision models set `api` t
 | `cost.tiers[].output` | number |  | Required. Output cost in USD per million tokens. |
 | `cost.tiers[].cacheRead` | number |  | Required. Cache-read cost in USD per million tokens. |
 | `cost.tiers[].cacheWrite` | number |  | Required. Cache-write cost in USD per million tokens. |
+| `cost.schedule` | `object[]` |  | Time-based rates. The first entry whose from, until, and windows all hold at the request start replaces the base rates for that request. A matching tier still takes precedence. |
+| `cost.schedule[].input` | number |  | Required. Input cost in USD per million tokens. |
+| `cost.schedule[].output` | number |  | Required. Output cost in USD per million tokens. |
+| `cost.schedule[].cacheRead` | number |  | Required. Cache-read cost in USD per million tokens. |
+| `cost.schedule[].cacheWrite` | number |  | Required. Cache-write cost in USD per million tokens. |
+| `cost.schedule[].from` | string |  | Requests started at or after this RFC 3339 date-time with offset use these rates. |
+| `cost.schedule[].until` | string |  | Requests started before this RFC 3339 date-time with offset use these rates. |
+| `cost.schedule[].windows` | object |  | Weekly windows, such as peak hours, read in a named time zone. |
+| `cost.schedule[].windows.timeZone` | string |  | Required. IANA time zone the days and hours are read in, such as UTC or Asia/Shanghai. |
+| `cost.schedule[].windows.days` | `("sun" \| "mon" \| "tue" \| "wed" \| "thu" \| "fri" \| "sat")[]` |  | Required. Weekdays the hours apply on. |
+| `cost.schedule[].windows.hours` | `object[]` |  | Required. Hour ranges on each listed day, such as { start: 9, end: 12 } for 09:00 to 11:59. |
+| `cost.schedule[].windows.hours[].start` | integer |  | Required. First hour, inclusive. |
+| `cost.schedule[].windows.hours[].end` | integer |  | Required. Hour the window closes, exclusive. |
 | `headers` | object |  | Request headers. Values resolve like apiKey. |
 | `contextWindow` | number |  | Required. Context window in tokens. |
 | `compat` | [object](#typesafe-system-one) |  | Compatibility settings for System One classifier APIs. |
@@ -140,6 +179,19 @@ Each `modelOverrides` key is the ID of a built-in or extension chat model. Unkno
 | `cost.tiers[].output` | number |  | Required. Output cost in USD per million tokens. |
 | `cost.tiers[].cacheRead` | number |  | Required. Cache-read cost in USD per million tokens. |
 | `cost.tiers[].cacheWrite` | number |  | Required. Cache-write cost in USD per million tokens. |
+| `cost.schedule` | `object[]` |  | Time-based rates. The first entry whose from, until, and windows all hold at the request start replaces the base rates for that request. A matching tier still takes precedence. |
+| `cost.schedule[].input` | number |  | Required. Input cost in USD per million tokens. |
+| `cost.schedule[].output` | number |  | Required. Output cost in USD per million tokens. |
+| `cost.schedule[].cacheRead` | number |  | Required. Cache-read cost in USD per million tokens. |
+| `cost.schedule[].cacheWrite` | number |  | Required. Cache-write cost in USD per million tokens. |
+| `cost.schedule[].from` | string |  | Requests started at or after this RFC 3339 date-time with offset use these rates. |
+| `cost.schedule[].until` | string |  | Requests started before this RFC 3339 date-time with offset use these rates. |
+| `cost.schedule[].windows` | object |  | Weekly windows, such as peak hours, read in a named time zone. |
+| `cost.schedule[].windows.timeZone` | string |  | Required. IANA time zone the days and hours are read in, such as UTC or Asia/Shanghai. |
+| `cost.schedule[].windows.days` | `("sun" \| "mon" \| "tue" \| "wed" \| "thu" \| "fri" \| "sat")[]` |  | Required. Weekdays the hours apply on. |
+| `cost.schedule[].windows.hours` | `object[]` |  | Required. Hour ranges on each listed day, such as { start: 9, end: 12 } for 09:00 to 11:59. |
+| `cost.schedule[].windows.hours[].start` | integer |  | Required. First hour, inclusive. |
+| `cost.schedule[].windows.hours[].end` | integer |  | Required. Hour the window closes, exclusive. |
 | `promptCache` | object |  | Best-effort prompt cache lifetime in seconds for the short and long retention tiers. Pi warms only tiers with a known lifetime. |
 | `contextWindow` | number |  | Context window in tokens. |
 | `maxTokens` | number |  | Maximum output tokens. |
@@ -169,6 +221,19 @@ Each `imageModelOverrides` key is the ID of an image model.
 | `cost.tiers[].output` | number |  | Required. Output cost in USD per million tokens. |
 | `cost.tiers[].cacheRead` | number |  | Required. Cache-read cost in USD per million tokens. |
 | `cost.tiers[].cacheWrite` | number |  | Required. Cache-write cost in USD per million tokens. |
+| `cost.schedule` | `object[]` |  | Time-based rates. The first entry whose from, until, and windows all hold at the request start replaces the base rates for that request. A matching tier still takes precedence. |
+| `cost.schedule[].input` | number |  | Required. Input cost in USD per million tokens. |
+| `cost.schedule[].output` | number |  | Required. Output cost in USD per million tokens. |
+| `cost.schedule[].cacheRead` | number |  | Required. Cache-read cost in USD per million tokens. |
+| `cost.schedule[].cacheWrite` | number |  | Required. Cache-write cost in USD per million tokens. |
+| `cost.schedule[].from` | string |  | Requests started at or after this RFC 3339 date-time with offset use these rates. |
+| `cost.schedule[].until` | string |  | Requests started before this RFC 3339 date-time with offset use these rates. |
+| `cost.schedule[].windows` | object |  | Weekly windows, such as peak hours, read in a named time zone. |
+| `cost.schedule[].windows.timeZone` | string |  | Required. IANA time zone the days and hours are read in, such as UTC or Asia/Shanghai. |
+| `cost.schedule[].windows.days` | `("sun" \| "mon" \| "tue" \| "wed" \| "thu" \| "fri" \| "sat")[]` |  | Required. Weekdays the hours apply on. |
+| `cost.schedule[].windows.hours` | `object[]` |  | Required. Hour ranges on each listed day, such as { start: 9, end: 12 } for 09:00 to 11:59. |
+| `cost.schedule[].windows.hours[].start` | integer |  | Required. First hour, inclusive. |
+| `cost.schedule[].windows.hours[].end` | integer |  | Required. Hour the window closes, exclusive. |
 | `headers` | object |  | Request headers. Values resolve like apiKey. |
 | `output` | `("text" \| "image")[]` |  | Output modalities. Must include "image"; "text" means the model can also return text. |
 
@@ -193,6 +258,19 @@ Each `classifierModelOverrides` key is the ID of a decision model.
 | `cost.tiers[].output` | number |  | Required. Output cost in USD per million tokens. |
 | `cost.tiers[].cacheRead` | number |  | Required. Cache-read cost in USD per million tokens. |
 | `cost.tiers[].cacheWrite` | number |  | Required. Cache-write cost in USD per million tokens. |
+| `cost.schedule` | `object[]` |  | Time-based rates. The first entry whose from, until, and windows all hold at the request start replaces the base rates for that request. A matching tier still takes precedence. |
+| `cost.schedule[].input` | number |  | Required. Input cost in USD per million tokens. |
+| `cost.schedule[].output` | number |  | Required. Output cost in USD per million tokens. |
+| `cost.schedule[].cacheRead` | number |  | Required. Cache-read cost in USD per million tokens. |
+| `cost.schedule[].cacheWrite` | number |  | Required. Cache-write cost in USD per million tokens. |
+| `cost.schedule[].from` | string |  | Requests started at or after this RFC 3339 date-time with offset use these rates. |
+| `cost.schedule[].until` | string |  | Requests started before this RFC 3339 date-time with offset use these rates. |
+| `cost.schedule[].windows` | object |  | Weekly windows, such as peak hours, read in a named time zone. |
+| `cost.schedule[].windows.timeZone` | string |  | Required. IANA time zone the days and hours are read in, such as UTC or Asia/Shanghai. |
+| `cost.schedule[].windows.days` | `("sun" \| "mon" \| "tue" \| "wed" \| "thu" \| "fri" \| "sat")[]` |  | Required. Weekdays the hours apply on. |
+| `cost.schedule[].windows.hours` | `object[]` |  | Required. Hour ranges on each listed day, such as { start: 9, end: 12 } for 09:00 to 11:59. |
+| `cost.schedule[].windows.hours[].start` | integer |  | Required. First hour, inclusive. |
+| `cost.schedule[].windows.hours[].end` | integer |  | Required. Hour the window closes, exclusive. |
 | `headers` | object |  | Request headers. Values resolve like apiKey. |
 | `contextWindow` | number |  | Context window in tokens. |
 | `compat` | [object](#typesafe-system-one) |  | Compatibility settings for System One classifier APIs. |

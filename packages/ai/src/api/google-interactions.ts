@@ -431,7 +431,7 @@ class StepConverter {
 			totalTokens: usage.total_tokens ?? 0,
 			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 		};
-		calculateCost(this.model, this.output.usage);
+		calculateCost(this.model, this.output.usage, this.output.timestamp);
 	}
 }
 
