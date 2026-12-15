@@ -76,15 +76,18 @@ diff -ruN a/src/lifecycle/create-subagent-session.ts b/src/lifecycle/create-suba
    /**
     * Tool definitions supplied directly rather than by an extension. The SDK
     * filters these through `tools` too, so every name here must also be listed
-@@ -228,6 +234,7 @@
+@@ -228,8 +234,10 @@
      {
        cwd: snapshot.cwd,
        parentSystemPrompt: snapshot.systemPrompt,
 +      parentActiveTools: snapshot.activeToolNames,
        parentPortablePrompt: snapshot.portablePrompt,
        parentModel: snapshot.model,
++      parentThinkingLevel: snapshot.thinkingLevel,
        modelRegistry: snapshot.modelRegistry,
-@@ -255,6 +262,19 @@
+       resolvePromptInheritance: deps.resolvePromptInheritance,
+     },
+@@ -255,6 +263,19 @@
    const sessionSettings = deps.io.createSettingsManager(cfg.effectiveCwd, agentDir);
    const loaderSettings = deps.io.createLoaderSettingsManager(sessionSettings);
  
@@ -104,7 +107,7 @@ diff -ruN a/src/lifecycle/create-subagent-session.ts b/src/lifecycle/create-suba
    // Children inherit the parent's skills and every extension the composition
    // root did not exclude (#696), plus the Pi built-ins their tools call for —
    // Pi supplies those to its own CLI session only.
-@@ -273,7 +293,8 @@
+@@ -273,7 +294,8 @@
      noContextFiles: true,
      systemPromptOverride: () => cfg.systemPrompt,
      appendSystemPromptOverride: () => [],
@@ -114,7 +117,7 @@ diff -ruN a/src/lifecycle/create-subagent-session.ts b/src/lifecycle/create-suba
    });
    await loader.reload();
  
-@@ -285,7 +306,6 @@
+@@ -285,7 +307,6 @@
    sessionManager.newSession({ parentSession: params.parentSession?.parentSessionId });
    const sessionId = sessionManager.getSessionId();
  
@@ -122,7 +125,7 @@ diff -ruN a/src/lifecycle/create-subagent-session.ts b/src/lifecycle/create-suba
    const { session } = await deps.io.createSession({
      cwd: cfg.effectiveCwd,
      agentDir,
-@@ -293,9 +313,12 @@
+@@ -293,9 +314,12 @@
      settingsManager: sessionSettings,
      modelRegistry: snapshot.modelRegistry,
      model: cfg.model,
@@ -140,7 +143,16 @@ diff -ruN a/src/lifecycle/create-subagent-session.ts b/src/lifecycle/create-suba
 diff -ruN a/src/lifecycle/parent-snapshot.ts b/src/lifecycle/parent-snapshot.ts
 --- a/src/lifecycle/parent-snapshot.ts
 +++ b/src/lifecycle/parent-snapshot.ts
-@@ -38,6 +38,10 @@
+@@ -5,7 +5,7 @@
+ import type { Model } from "@earendil-works/pi-ai";
+ import { buildParentContext } from "#src/session/context";
+ import type { ModelRegistry } from "#src/session/model-resolver";
+-import type { SessionContext } from "#src/types";
++import type { SessionContext, ThinkingLevel } from "#src/types";
+ 
+ /**
+  * The parent session's operator-authored prompt parts, as Pi reports them on
+@@ -38,10 +38,16 @@
    cwd: string;
    /** Parent's effective system prompt (for append-mode agents). */
    systemPrompt: string;
@@ -151,6 +163,20 @@ diff -ruN a/src/lifecycle/parent-snapshot.ts b/src/lifecycle/parent-snapshot.ts
    /** Parent's current model instance (fallback when agent config has no model). */
    model: Model<any> | undefined;
    /** Model registry for resolving config.model strings and creating sessions. */
+   modelRegistry: ModelRegistry;
++  /** Parent's thinking level at spawn (fallback when neither the caller nor the agent config names one). */
++  thinkingLevel?: ThinkingLevel;
+   /** Pre-built parent conversation text (when inheritContext was requested). */
+   parentContext?: string;
+   /**
+@@ -72,6 +78,7 @@
+     systemPrompt: ctx.getSystemPrompt(),
+     model: ctx.model,
+     modelRegistry: ctx.modelRegistry,
++    thinkingLevel: ctx.thinkingLevel,
+     // eslint-disable-next-line @typescript-eslint/prefer-nullish-coalescing -- || intentional: converts empty string to undefined as well as null/undefined
+     parentContext: parentContext || undefined,
+     portablePrompt: buildPortablePrompt(promptOptions),
 diff -ruN a/src/runtime.ts b/src/runtime.ts
 --- a/src/runtime.ts
 +++ b/src/runtime.ts
@@ -395,7 +421,16 @@ diff -ruN a/src/session/session-config.ts b/src/session/session-config.ts
    /** Parent's operator-authored parts, for a child on a re-homing provider. */
    parentPortablePrompt?: string;
    /**
-@@ -195,6 +197,7 @@
+@@ -71,6 +73,8 @@
+   resolvePromptInheritance?: (provider: string | undefined) => PromptInheritance;
+   /** Parent's current model instance (fallback when agent config has no model). */
+   parentModel?: Model<any>;
++  /** Parent's thinking level at spawn (fallback when agent config has no thinking level). */
++  parentThinkingLevel?: ThinkingLevel;
+   /** Model registry for resolving config.model strings. */
+   modelRegistry: ModelRegistry;
+ }
+@@ -195,12 +199,13 @@
        cwd: ctx.cwd,
        strategy: ctx.resolvePromptInheritance?.(model?.provider) ?? "full",
        portablePrompt: ctx.parentPortablePrompt,
@@ -403,6 +438,14 @@ diff -ruN a/src/session/session-config.ts b/src/session/session-config.ts
      },
      io.loadProjectContext,
    );
+ 
+-  // Thinking level: explicit option > agent config > undefined (inherit)
+-  const thinkingLevel = options.thinkingLevel ?? agentConfig.thinking;
++  // Thinking level: explicit option > agent config > parent's level at spawn
++  const thinkingLevel = options.thinkingLevel ?? agentConfig.thinking ?? ctx.parentThinkingLevel;
+ 
+   // Per-agent max turns (combined with per-call maxTurns and defaultMaxTurns by resolveTurnLimits)
+   const agentMaxTurns = agentConfig.maxTurns;
 diff -ruN a/src/tools/agent-tool.ts b/src/tools/agent-tool.ts
 --- a/src/tools/agent-tool.ts
 +++ b/src/tools/agent-tool.ts
@@ -457,6 +500,18 @@ diff -ruN a/src/tools/agent-tool.ts b/src/tools/agent-tool.ts
  					}),
  				),
  				inherit_context: Type.Optional(
+diff -ruN a/src/types.ts b/src/types.ts
+--- a/src/types.ts
++++ b/src/types.ts
+@@ -109,6 +109,8 @@
+   readonly cwd: string;
+   readonly model: Model<any> | undefined;
+   readonly modelRegistry: ModelRegistry;
++  /** The parent's live thinking level; Pi's extension context reads it on every access. */
++  readonly thinkingLevel?: ThinkingLevel;
+   getSystemPrompt(): string;
+   readonly sessionManager: {
+     getSessionFile(): string | undefined;
 diff -ruN a/test/background-resume.test.ts b/test/background-resume.test.ts
 --- a/test/background-resume.test.ts
 +++ b/test/background-resume.test.ts
@@ -1048,5 +1103,90 @@ diff -ruN a/test/model-tag.test.ts b/test/model-tag.test.ts
 +  it("renders no tag when the model is unknown", () => {
 +    const [header] = renderRunningLines(widgetAgent(undefined), REGISTRY, 0, THEME);
 +    expect(header).not.toContain("[");
++  });
++});
+diff -ruN a/test/thinking-default.test.ts b/test/thinking-default.test.ts
+--- a/test/thinking-default.test.ts
++++ b/test/thinking-default.test.ts
+@@ -0,0 +1,81 @@
++// Tests for the Pi fork's pi-subagents patch: a child with no thinking level from its caller or its
++// agent file starts at the level its parent ran at when it was spawned.
++// Run: cd packages/coding-agent/bundle/node_modules/@gotgenes/pi-subagents && bun test ./test
++
++import { describe, expect, it } from "bun:test";
++import type { AgentConfigLookup } from "#src/config/agent-types";
++import { buildParentSnapshot } from "#src/lifecycle/parent-snapshot";
++import { assembleSessionConfig } from "#src/session/session-config";
++import type { SessionContext, ThinkingLevel } from "#src/types";
++
++const ENV = { branch: "", isGitRepo: false, platform: "linux" };
++const PARENT_CWD = "/work";
++
++// childThinking resolves the thinking level of a child spawned from a parent at parentLevel.
++function childThinking(
++  parentLevel: ThinkingLevel | undefined,
++  callerLevel: ThinkingLevel | undefined,
++  agentLevel: ThinkingLevel | undefined,
++): ThinkingLevel | undefined {
++  const registry: AgentConfigLookup = {
++    getToolNamesForType: () => ["read"],
++    resolveAgentConfig: (type) => ({
++      description: type,
++      name: type,
++      promptMode: "append",
++      systemPrompt: "",
++      thinking: agentLevel,
++      toolNames: ["read"],
++    }),
++  };
++  return assembleSessionConfig(
++    "general-purpose",
++    {
++      cwd: PARENT_CWD,
++      modelRegistry: { find: () => undefined } as never,
++      parentSystemPrompt: "",
++      parentThinkingLevel: parentLevel,
++    },
++    { thinkingLevel: callerLevel },
++    ENV,
++    registry,
++    { buildAgentPrompt: () => "prompt", loadProjectContext: () => undefined },
++  ).thinkingLevel;
++}
++
++describe("child thinking default", () => {
++  it("snapshots the parent's level as it is when the child is spawned", () => {
++    let level: ThinkingLevel = "high";
++    const ctx = {
++      cwd: PARENT_CWD,
++      getSystemPrompt: () => "",
++      model: undefined,
++      modelRegistry: { find: () => undefined },
++      sessionManager: { getBranch: () => [], getSessionFile: () => undefined, getSessionId: () => "parent" },
++      get thinkingLevel() {
++        return level;
++      },
++    } as unknown as SessionContext;
++    level = "xhigh";
++
++    expect(buildParentSnapshot(ctx).thinkingLevel).toBe("xhigh");
++  });
++
++  it("gives a child with no caller or agent level the parent's level", () => {
++    expect(childThinking("xhigh", undefined, undefined)).toBe("xhigh");
++    expect(childThinking("off", undefined, undefined)).toBe("off");
++  });
++
++  it("lets the caller's level win over the agent's and the parent's", () => {
++    expect(childThinking("xhigh", "low", undefined)).toBe("low");
++    expect(childThinking("xhigh", "low", "medium")).toBe("low");
++  });
++
++  it("lets the agent's level win over the parent's", () => {
++    expect(childThinking("xhigh", undefined, "medium")).toBe("medium");
++  });
++
++  it("leaves the level unset when nothing names one", () => {
++    expect(childThinking(undefined, undefined, undefined)).toBeUndefined();
 +  });
 +});
