@@ -1704,6 +1704,7 @@ export class AgentSession {
 			this._cacheWarmer.cancel();
 		}
 		cleanupSessionResources(this.sessionId);
+		this.sessionManager.close();
 	}
 
 	// =========================================================================

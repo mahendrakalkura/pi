@@ -638,7 +638,9 @@ export function loadEntriesFromFile(filePath: string): FileEntry[] {
 	const fd = openSync(resolvedFilePath, "r");
 	try {
 		const decoder = new StringDecoder("utf8");
-		const buffer = Buffer.allocUnsafe(SESSION_READ_BUFFER_SIZE);
+		const fileSize = fstatSync(fd).size;
+		const bufferSize = Math.min(SESSION_READ_BUFFER_SIZE, Math.max(4096, fileSize));
+		const buffer = Buffer.allocUnsafe(bufferSize);
 
 		while (true) {
 			const bytesRead = readSync(fd, buffer, 0, buffer.length, null);
@@ -1606,6 +1608,11 @@ export class SessionManager {
 			this._closeAppendFile();
 			throw error;
 		}
+	}
+
+	/** Close any open append file handle immediately (e.g. on session disposal). */
+	close(): void {
+		this._closeAppendFile();
 	}
 
 	private _closeAppendFile(): void {
