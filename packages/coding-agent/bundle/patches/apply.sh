@@ -3,7 +3,9 @@
 # - chrome-devtools-mcp.patch makes chrome-devtools-mcp name the CDP target of every page it lists, so
 #   the browser guard in the dotfiles knows which window holds each page.
 # - pi-browser-use.patch reports a browser tool call that outlives its 60 s timeout as a timeout,
-#   instead of the "Allow remote debugging?" prompt text `existing` mode gives every failure.
+#   instead of the "Allow remote debugging?" prompt text `existing` mode gives every failure. It also
+#   removes the upstream `upstream tool call failed` stderr line, because the thrown error already
+#   reaches the model and the TUI line looked like a breakage; requested by the user on 2026-12-18.
 # - pi-lsp-adapter.patch prevents cleanup from deleting or rewriting live owners' registrations.
 # - pi-lsp-errors.patch reports failed LSP requests as errors.
 # - pi-subagents.patch copies the active and callable tools and compiled-in extensions into children.

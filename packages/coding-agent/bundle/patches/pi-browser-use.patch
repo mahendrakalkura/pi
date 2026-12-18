@@ -21,10 +21,12 @@ diff -ruN a/dist/client.js b/dist/client.js
  const MCP_SYSTEM_ERROR_CODE_PATTERN = /^(?:EACCES|EADDRINUSE|ECONNREFUSED|ECONNRESET|EHOSTUNREACH|ENOENT|ENOTEMPTY|ENOTFOUND|EPERM|ETIMEDOUT)$/;
  const require = createRequire(import.meta.url);
  const chromeDevToolsMcpPackagePath = require.resolve('chrome-devtools-mcp/package.json');
-@@ -200,6 +204,9 @@
+@@ -198,8 +202,9 @@
+             if (this.state !== 'ready' || this.client !== client) {
+                 throw new Error('Browser connection lost; retry the tool.');
              }
-             const errorName = error instanceof Error ? error.name : 'UnknownError';
-             console.error(`[pi-browser-use] upstream tool call failed (${errorName})`);
+-            const errorName = error instanceof Error ? error.name : 'UnknownError';
+-            console.error(`[pi-browser-use] upstream tool call failed (${errorName})`);
 +            if (error?.code === MCP_REQUEST_TIMEOUT_CODE) {
 +                throw new Error(TOOL_CALL_TIMEOUT_MESSAGE);
 +            }
@@ -34,7 +36,7 @@ diff -ruN a/dist/client.js b/dist/client.js
 diff -ruN a/test/tool-call-timeout.test.ts b/test/tool-call-timeout.test.ts
 --- a/test/tool-call-timeout.test.ts
 +++ b/test/tool-call-timeout.test.ts
-@@ -0,0 +1,56 @@
+@@ -0,0 +1,65 @@
 +// Tests for the Pi fork's pi-browser-use patch. The bundle installs no vitest, so these run under Bun:
 +// cd packages/coding-agent/bundle/node_modules/pi-browser-use && bun test ./test
 +
@@ -59,9 +61,9 @@ diff -ruN a/test/tool-call-timeout.test.ts b/test/tool-call-timeout.test.ts
 +}
 +
 +describe("DevToolsClient.callTool failures", () => {
-+	const quiet = spyOn(console, "error").mockImplementation(() => {});
++	const consoleError = spyOn(console, "error").mockImplementation(() => {});
 +
-+	afterEach(() => quiet.mockClear());
++	afterEach(() => consoleError.mockClear());
 +
 +	it("reports a timeout as a timeout in existing mode", async () => {
 +		const timeout = new McpError(ErrorCode.RequestTimeout, "Request timed out", { timeout: 60_000 });
@@ -78,6 +80,15 @@ diff -ruN a/test/tool-call-timeout.test.ts b/test/tool-call-timeout.test.ts
 +		const closed = new McpError(ErrorCode.ConnectionClosed, "Connection closed");
 +		await expect(readyClient("existing", closed).callTool("list_pages", {})).rejects.toThrow(POPUP_MESSAGE);
 +		await expect(readyClient("existing", new Error("boom")).callTool("list_pages", {})).rejects.toThrow(POPUP_MESSAGE);
++	});
++
++	// The thrown error reaches the model, so the upstream "upstream tool call failed" stderr line only looked like a breakage in the TUI.
++	it("throws without writing to stderr", async () => {
++		const timeout = new McpError(ErrorCode.RequestTimeout, "Request timed out", { timeout: 60_000 });
++		await expect(readyClient("existing", timeout).callTool("evaluate_script", {})).rejects.toThrow(TOOL_CALL_TIMEOUT_MESSAGE);
++		await expect(readyClient("existing", new Error("boom")).callTool("list_pages", {})).rejects.toThrow(POPUP_MESSAGE);
++		await expect(readyClient("fresh", new Error("boom")).callTool("list_pages", {})).rejects.toThrow(/^Browser tool call failed\.$/);
++		expect(consoleError).not.toHaveBeenCalled();
 +	});
 +
 +	it("reports a dropped connection as lost", async () => {
