@@ -78,6 +78,8 @@ const TOKEN_FAMILIES: Record<ThemeToken, FamilyName> = {
 	userMessageText: "neutral",
 	customMessageText: "neutral",
 	toolTitle: "neutral",
+	mdBold: "neutral",
+	mdItalic: "neutral",
 	syntaxOperator: "neutral",
 	syntaxPunctuation: "neutral",
 	muted: "neutral",
@@ -291,8 +293,8 @@ const each = (tokens: ThemeToken[], on: Surface[], level: Level): Rule[] =>
 
 const RULES: Rule[] = [
 	...each(PANELS, ["background"], "panel"),
-	{ token: "text", on: ["background"], level: "text" },
-	{ token: "text", on: ["selectedBg"], level: "textOnPanel" },
+	...each(["text", "mdBold", "mdItalic"], ["background"], "text"),
+	...each(["text", "mdBold", "mdItalic"], ["selectedBg"], "textOnPanel"),
 	{ token: "userMessageText", on: ["userMessageBg"], level: "textOnPanel" },
 	{ token: "toolTitle", on: TOOL_PANELS, level: "textOnPanel" },
 	...each(["accent", "success", "error", "warning"], ["background", "selectedBg", ...TOOL_PANELS], "readable"),
@@ -344,7 +346,7 @@ const READABLE_FLOOR: Record<ThemeAppearance, Level> = { dark: "readable", light
 const FOREGROUND_LEVEL: Level = "emphasis";
 
 /** Text-level tokens that take the terminal's foreground. */
-const FOREGROUND_TOKENS: ThemeColor[] = ["text", "userMessageText", "toolTitle"];
+const FOREGROUND_TOKENS: ThemeColor[] = ["text", "userMessageText", "toolTitle", "mdBold", "mdItalic"];
 
 /** WCAG 2 contrast ratio that body text must reach on the surfaces it is drawn on. */
 const TEXT_MINIMUM_WCAG_CONTRAST = 4.5;

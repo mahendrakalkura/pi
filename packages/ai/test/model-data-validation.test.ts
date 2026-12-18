@@ -4,7 +4,6 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { hydrateModelCatalog } from "../scripts/hydrate-model-catalog.ts";
 import {
-	assertExactModelIds,
 	createModelDataManifest,
 	MODEL_DATA_MANIFEST_FILE,
 	MODEL_DATA_SCHEMA_VERSION,
@@ -126,7 +125,7 @@ describe("published model catalog hydration", () => {
 			type: "image",
 			id: "model-a",
 			name: "Model A Image",
-			api: "openrouter-images",
+			api: "openrouter-chat-images",
 			provider: "test-provider",
 			baseUrl: "https://example.test/v1",
 			input: ["text"],
@@ -137,7 +136,7 @@ describe("published model catalog hydration", () => {
 		writeFileSync(catalogPath, JSON.stringify({ "test-provider": [chatModel(values), image] }));
 		hydrateModelCatalog(packageRoot, catalogPath);
 		expect(readModelDataStructure(packageRoot)).toEqual({
-			"test-provider": { "chat:model-a": "openai-completions", "image:model-a": "openrouter-images" },
+			"test-provider": { "chat:model-a": "openai-completions", "image:model-a": "openrouter-chat-images" },
 		});
 	});
 
@@ -178,18 +177,6 @@ describe("published model catalog hydration", () => {
 });
 
 describe("generated model data validation", () => {
-	it("rejects a missing upstream model from an exact generated allowlist", () => {
-		expect(() => assertExactModelIds("qwen-token-plan-individual", ["model-a", "model-b"], ["model-a"])).toThrow(
-			"qwen-token-plan-individual model IDs do not match (missing: model-b)",
-		);
-	});
-
-	it("rejects an unexpected model from an exact generated allowlist", () => {
-		expect(() => assertExactModelIds("test-provider", ["model-a"], ["model-a", "model-b"])).toThrow(
-			"test-provider model IDs do not match (extra: model-b)",
-		);
-	});
-
 	it("reads and validates API-grouped model data", () => {
 		const { dataDir, packageRoot, structure } = createFixture();
 		expect(readModelDataStructure(packageRoot)).toEqual(structure);
@@ -352,4 +339,40 @@ describe("generated model data validation", () => {
 		);
 		expect(() => readModelDataStructure(packageRoot)).toThrow("aggregator and provider shards do not match");
 	});
+
+	it.each(["google-generative-ai", "google-vertex"] as const)(
+		"rejects unsupported Google thinkingLevelMap values for %s",
+		(api) => {
+			const fixture = createFixture();
+			const structure: ModelDataStructure = { "test-provider": { "chat:model-a": api } };
+			const model = fixture.values["chat:model-a"] as Record<string, unknown>;
+			model.api = api;
+			model.reasoning = true;
+			model.thinkingLevelMap = {
+				off: null,
+				minimal: null,
+				low: "low",
+				medium: "medium",
+				high: "high",
+				xhigh: "max",
+				max: null,
+			};
+			writeFixtureData(fixture.dataDir, structure, fixture.values, MODEL_DATA_SCHEMA_VERSION, api);
+			expect(() => validateModelDataDirectory(structure, fixture.dataDir)).toThrow(
+				"unsupported Google thinkingLevelMap.xhigh",
+			);
+
+			model.thinkingLevelMap = {
+				off: null,
+				minimal: null,
+				low: "low",
+				medium: "medium",
+				high: "high",
+				xhigh: "xhigh",
+				max: null,
+			};
+			writeFixtureData(fixture.dataDir, structure, fixture.values, MODEL_DATA_SCHEMA_VERSION, api);
+			expect(() => validateModelDataDirectory(structure, fixture.dataDir)).not.toThrow();
+		},
+	);
 });

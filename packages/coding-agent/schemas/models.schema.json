@@ -94,7 +94,7 @@
                   },
                   "thinkingLevelMap": {
                     "$ref": "#/$defs/ThinkingLevelMap",
-                    "description": "Provider value sent for each thinking level. null marks a level unsupported. Levels the model does not map use the provider's default value through high; xhigh and max are unsupported."
+                    "description": "Provider value sent for each thinking level. A string is sent to the provider; null hides the level. Levels left out use the provider's default value for off through high; xhigh and max are opt-in and only offered when mapped to a string."
                   },
                   "input": {
                     "type": "array",
@@ -218,7 +218,7 @@
                     },
                     "thinkingLevelMap": {
                       "$ref": "#/$defs/ThinkingLevelMap",
-                      "description": "Provider value sent for each thinking level. null marks a level unsupported. Levels the model does not map use the provider's default value through high; xhigh and max are unsupported."
+                      "description": "Provider value sent for each thinking level. A string is sent to the provider; null hides the level. Levels left out use the provider's default value for off through high; xhigh and max are opt-in and only offered when mapped to a string."
                     },
                     "input": {
                       "type": "array",
@@ -250,6 +250,10 @@
                         "cacheWrite": {
                           "type": "number",
                           "description": "Cache-write cost in USD per million tokens."
+                        },
+                        "imageOutput": {
+                          "type": "number",
+                          "description": "Image output cost in USD per million tokens, for models that generate images. Image output tokens use this rate and the rest of output (text and reasoning) uses `output`. Unset means image tokens cost `output`."
                         },
                         "tiers": {
                           "type": "array",
@@ -286,6 +290,110 @@
                             ]
                           },
                           "description": "Request-wide pricing tiers. The highest matching input threshold applies to the full request."
+                        },
+                        "schedule": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "input": {
+                                "type": "number",
+                                "description": "Input cost in USD per million tokens."
+                              },
+                              "output": {
+                                "type": "number",
+                                "description": "Output cost in USD per million tokens."
+                              },
+                              "cacheRead": {
+                                "type": "number",
+                                "description": "Cache-read cost in USD per million tokens."
+                              },
+                              "cacheWrite": {
+                                "type": "number",
+                                "description": "Cache-write cost in USD per million tokens."
+                              },
+                              "from": {
+                                "type": "string",
+                                "format": "date-time",
+                                "description": "Requests started at or after this RFC 3339 date-time with offset use these rates."
+                              },
+                              "until": {
+                                "type": "string",
+                                "format": "date-time",
+                                "description": "Requests started before this RFC 3339 date-time with offset use these rates."
+                              },
+                              "windows": {
+                                "type": "object",
+                                "properties": {
+                                  "timeZone": {
+                                    "type": "string",
+                                    "description": "IANA time zone the days and hours are read in, such as UTC or Asia/Shanghai."
+                                  },
+                                  "days": {
+                                    "type": "array",
+                                    "items": {
+                                      "enum": [
+                                        "sun",
+                                        "mon",
+                                        "tue",
+                                        "wed",
+                                        "thu",
+                                        "fri",
+                                        "sat"
+                                      ]
+                                    },
+                                    "description": "Weekdays the hours apply on."
+                                  },
+                                  "hours": {
+                                    "type": "array",
+                                    "items": {
+                                      "type": "object",
+                                      "properties": {
+                                        "start": {
+                                          "type": "integer",
+                                          "minimum": 0,
+                                          "maximum": 23,
+                                          "description": "First hour, inclusive."
+                                        },
+                                        "end": {
+                                          "type": "integer",
+                                          "minimum": 1,
+                                          "maximum": 24,
+                                          "description": "Hour the window closes, exclusive."
+                                        }
+                                      },
+                                      "required": [
+                                        "start",
+                                        "end"
+                                      ]
+                                    },
+                                    "description": "Hour ranges on each listed day, such as { start: 9, end: 12 } for 09:00 to 11:59."
+                                  },
+                                  "excludeDates": {
+                                    "type": "array",
+                                    "items": {
+                                      "type": "string",
+                                      "format": "date"
+                                    },
+                                    "description": "Dates, as YYYY-MM-DD in the time zone, on which the hours do not apply, such as public holidays."
+                                  }
+                                },
+                                "required": [
+                                  "timeZone",
+                                  "days",
+                                  "hours"
+                                ],
+                                "description": "Weekly windows, such as peak hours, read in a named time zone."
+                              }
+                            },
+                            "required": [
+                              "input",
+                              "output",
+                              "cacheRead",
+                              "cacheWrite"
+                            ]
+                          },
+                          "description": "Time-based rates. The first entry whose from, until, and windows all hold at the request start replaces the base rates for that request. A matching tier still takes precedence."
                         }
                       }
                     },
@@ -400,6 +508,10 @@
           "type": "number",
           "description": "Cache-write cost in USD per million tokens."
         },
+        "imageOutput": {
+          "type": "number",
+          "description": "Image output cost in USD per million tokens, for models that generate images. Image output tokens use this rate and the rest of output (text and reasoning) uses `output`. Unset means image tokens cost `output`."
+        },
         "tiers": {
           "type": "array",
           "items": {
@@ -435,6 +547,110 @@
             ]
           },
           "description": "Request-wide pricing tiers. The highest matching input threshold applies to the full request."
+        },
+        "schedule": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "input": {
+                "type": "number",
+                "description": "Input cost in USD per million tokens."
+              },
+              "output": {
+                "type": "number",
+                "description": "Output cost in USD per million tokens."
+              },
+              "cacheRead": {
+                "type": "number",
+                "description": "Cache-read cost in USD per million tokens."
+              },
+              "cacheWrite": {
+                "type": "number",
+                "description": "Cache-write cost in USD per million tokens."
+              },
+              "from": {
+                "type": "string",
+                "format": "date-time",
+                "description": "Requests started at or after this RFC 3339 date-time with offset use these rates."
+              },
+              "until": {
+                "type": "string",
+                "format": "date-time",
+                "description": "Requests started before this RFC 3339 date-time with offset use these rates."
+              },
+              "windows": {
+                "type": "object",
+                "properties": {
+                  "timeZone": {
+                    "type": "string",
+                    "description": "IANA time zone the days and hours are read in, such as UTC or Asia/Shanghai."
+                  },
+                  "days": {
+                    "type": "array",
+                    "items": {
+                      "enum": [
+                        "sun",
+                        "mon",
+                        "tue",
+                        "wed",
+                        "thu",
+                        "fri",
+                        "sat"
+                      ]
+                    },
+                    "description": "Weekdays the hours apply on."
+                  },
+                  "hours": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "start": {
+                          "type": "integer",
+                          "minimum": 0,
+                          "maximum": 23,
+                          "description": "First hour, inclusive."
+                        },
+                        "end": {
+                          "type": "integer",
+                          "minimum": 1,
+                          "maximum": 24,
+                          "description": "Hour the window closes, exclusive."
+                        }
+                      },
+                      "required": [
+                        "start",
+                        "end"
+                      ]
+                    },
+                    "description": "Hour ranges on each listed day, such as { start: 9, end: 12 } for 09:00 to 11:59."
+                  },
+                  "excludeDates": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "format": "date"
+                    },
+                    "description": "Dates, as YYYY-MM-DD in the time zone, on which the hours do not apply, such as public holidays."
+                  }
+                },
+                "required": [
+                  "timeZone",
+                  "days",
+                  "hours"
+                ],
+                "description": "Weekly windows, such as peak hours, read in a named time zone."
+              }
+            },
+            "required": [
+              "input",
+              "output",
+              "cacheRead",
+              "cacheWrite"
+            ]
+          },
+          "description": "Time-based rates. The first entry whose from, until, and windows all hold at the request start replaces the base rates for that request. A matching tier still takes precedence."
         }
       },
       "required": [
@@ -552,6 +768,14 @@
           "type": "boolean",
           "description": "Whether a user message after tool results requires an assistant message in between. Default: auto-detected from URL."
         },
+        "requiresNonNullAssistantContent": {
+          "type": "boolean",
+          "description": "Whether replayed assistant messages with no text (e.g. tool-call-only messages) must send \"\" instead of null content. Default: false."
+        },
+        "requiresToolsWithToolHistory": {
+          "type": "boolean",
+          "description": "Whether requests without tools must send \"tools\": [] when the conversation contains tool calls or tool results. Needed by some proxies in front of Anthropic, such as older LiteLLM versions. Default: false, the field is omitted."
+        },
         "requiresThinkingAsText": {
           "type": "boolean",
           "description": "Whether thinking blocks must be converted to text blocks with <thinking> delimiters. Default: auto-detected from URL."
@@ -573,6 +797,10 @@
             {
               "type": "string",
               "const": "deepseek"
+            },
+            {
+              "type": "string",
+              "const": "ant-ling"
             },
             {
               "type": "string",
@@ -601,13 +829,9 @@
             {
               "type": "string",
               "const": "string-thinking"
-            },
-            {
-              "type": "string",
-              "const": "ant-ling"
             }
           ],
-          "description": "Format for reasoning or thinking parameters. When omitted, Pi auto-detects the format from the provider URL. \"openai\" uses reasoning_effort, \"openrouter\" uses reasoning.effort, \"deepseek\" uses thinking.type plus reasoning_effort when supported, \"together\" uses reasoning.enabled plus reasoning_effort when supported, \"baseten\" uses configurable chat_template_args plus reasoning_effort when supported, \"zai\" uses thinking.type, \"qwen\" uses top-level enable_thinking, \"qwen-chat-template\" uses chat_template_kwargs.enable_thinking and preserve_thinking, \"chat-template\" uses configurable chat_template_kwargs, \"string-thinking\" uses top-level thinking, and \"ant-ling\" uses reasoning.effort only when the mapped effort is non-null."
+          "description": "Format for reasoning or thinking parameters. When omitted, Pi auto-detects the format from the provider URL. \"openai\" uses reasoning_effort, \"openrouter\" uses reasoning.effort, \"deepseek\" (deprecated alias: \"ant-ling\") uses thinking.type plus reasoning_effort when supported, \"together\" uses reasoning.enabled plus reasoning_effort when supported, \"baseten\" uses configurable chat_template_args plus reasoning_effort when supported, \"zai\" uses thinking.type, \"qwen\" uses top-level enable_thinking, \"qwen-chat-template\" uses chat_template_kwargs.enable_thinking and preserve_thinking, \"chat-template\" uses configurable chat_template_kwargs, and \"string-thinking\" uses top-level thinking."
         },
         "chatTemplateKwargs": {
           "type": "object",
@@ -1013,6 +1237,23 @@
           ],
           "description": "Session-affinity header format. Defaults are API-specific or auto-detected."
         },
+        "promptCacheKeyMode": {
+          "anyOf": [
+            {
+              "type": "string",
+              "const": "auto"
+            },
+            {
+              "type": "string",
+              "const": "enabled"
+            },
+            {
+              "type": "string",
+              "const": "disabled"
+            }
+          ],
+          "description": "Controls the prompt_cache_key request field for openai-completions and openai-responses: auto keeps each API's default, enabled sends it whenever caching is active, disabled never sends it. Default: auto."
+        },
         "supportsLongCacheRetention": {
           "type": "boolean",
           "description": "Whether the provider supports long prompt cache retention. Defaults are API-specific or auto-detected."
@@ -1020,6 +1261,11 @@
         "vllmPriority": {
           "type": "number",
           "description": "vLLM scheduler priority sent as the top-level priority request field. Lower values are handled earlier and the server default is 0. Only meaningful with --scheduling-policy priority. Off by default and not set on the generated catalog."
+        },
+        "billedCost": {
+          "type": "string",
+          "const": "new-api",
+          "description": "Read the billed cost of each request from the gateway after the stream ends. \"new-api\" looks up the x-api-request-id response header in the new-api token log (/api/log/token) and converts its quota with quota_per_unit from /api/status. Keeps the catalog cost when the lookup fails. Off by default."
         },
         "supportsAdditionalTools": {
           "type": "boolean",
@@ -1038,7 +1284,7 @@
         },
         "supportsMidConvoEffort": {
           "type": "boolean",
-          "description": "Whether thinking level changes are sent inside the conversation instead of changing the request's effort, so a change keeps the prompt cache. Used by the anthropic-messages and openai-responses APIs.",
+          "description": "Whether thinking level changes are sent inside the conversation instead of changing the request's effort, so a change keeps the prompt cache. Used by the anthropic-messages, openai-responses, and openai-codex-responses APIs.",
           "default": false
         },
         "supportsMaxOutputTokens": {
@@ -1081,6 +1327,10 @@
           "description": "Whether the exact model accepts mid-conversation tool_addition and tool_removal blocks. Requires supportsMidConvoSystemMessages.",
           "default": false
         },
+        "supportsMessageThreads": {
+          "type": "boolean",
+          "description": "Whether the endpoint supports Anthropic message threads, which let a request with a session id send only the new messages and continue from the previous reply. Default: true for a baseUrl on api.anthropic.com, false otherwise. Set true for gateways that forward the thread request field."
+        },
         "allowedFallbackModels": {
           "type": "array",
           "items": {
@@ -1107,6 +1357,11 @@
           },
           "maxItems": 3,
           "description": "Models Anthropic accepts for server-side refusal fallback, with local pricing metadata for returned fallback responses. When absent or empty, callers must omit fallbacks; Anthropic rejects the field for models with no permitted fallback targets."
+        },
+        "supportsReasoningReplay": {
+          "type": "boolean",
+          "description": "Whether the model accepts reasoning blocks from earlier assistant messages. When false, earlier reasoning is not sent back. The generated catalog disables this for Kimi K3 models, which fail on Converse when it is sent.",
+          "default": true
         },
         "imageInput": {
           "anyOf": [

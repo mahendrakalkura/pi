@@ -622,7 +622,21 @@ function parseEventType(eventTypeStr: string | undefined): KeyEventType {
 	return "press";
 }
 
+// One key press is matched against every keybinding: the input it arrived as is parsed once, not once per keybinding.
+let lastKittyData: string | undefined;
+let lastKittySequence: ParsedKittySequence | null = null;
+
 function parseKittySequence(data: string): ParsedKittySequence | null {
+	if (data !== lastKittyData) {
+		lastKittySequence = parseKittySequenceUncached(data);
+		lastKittyData = data;
+	} else if (lastKittySequence) {
+		_lastEventType = lastKittySequence.eventType;
+	}
+	return lastKittySequence;
+}
+
+function parseKittySequenceUncached(data: string): ParsedKittySequence | null {
 	// CSI u format with alternate keys (flag 4):
 	// \x1b[<codepoint>u
 	// \x1b[<codepoint>;<mod>u
@@ -769,7 +783,18 @@ function matchesKittySequence(data: string, expectedCodepoint: number, expectedM
 	return false;
 }
 
+let lastModifyOtherKeysData: string | undefined;
+let lastModifyOtherKeysSequence: ParsedModifyOtherKeysSequence | null = null;
+
 function parseModifyOtherKeysSequence(data: string): ParsedModifyOtherKeysSequence | null {
+	if (data !== lastModifyOtherKeysData) {
+		lastModifyOtherKeysSequence = parseModifyOtherKeysSequenceUncached(data);
+		lastModifyOtherKeysData = data;
+	}
+	return lastModifyOtherKeysSequence;
+}
+
+function parseModifyOtherKeysSequenceUncached(data: string): ParsedModifyOtherKeysSequence | null {
 	const match = data.match(/^\x1b\[27;(\d+);(\d+)~$/);
 	if (!match) return null;
 	const modValue = parseInt(match[1]!, 10);
@@ -867,9 +892,26 @@ function formatKeyNameWithModifiers(keyName: string, modifier: number): string |
 	return mods.length > 0 ? `${mods.join("+")}+${keyName}` : keyName;
 }
 
-function parseKeyId(
-	keyId: string,
-): { key: string; ctrl: boolean; shift: boolean; alt: boolean; super: boolean } | null {
+type ParsedKeyId = { key: string; modifier: number };
+
+/**
+ * Parsed key IDs, by ID. The IDs are the keybindings' keys (configurable, so they are not known in advance) and the
+ * few IDs code matches directly: a small set, matched on every key press.
+ */
+const parsedKeyIds = new Map<string, ParsedKeyId | null>();
+const MAX_PARSED_KEY_IDS = 512;
+
+function parseKeyId(keyId: string): ParsedKeyId | null {
+	let parsed = parsedKeyIds.get(keyId);
+	if (parsed === undefined) {
+		parsed = parseKeyIdUncached(keyId);
+		if (parsedKeyIds.size >= MAX_PARSED_KEY_IDS) parsedKeyIds.clear();
+		parsedKeyIds.set(keyId, parsed);
+	}
+	return parsed;
+}
+
+function parseKeyIdUncached(keyId: string): ParsedKeyId | null {
 	let key = keyId.toLowerCase();
 	const modifiers = new Set<(typeof MODIFIER_NAMES)[number]>();
 	while (true) {
@@ -880,13 +922,12 @@ function parseKeyId(
 		key = key.slice(modifier.length + 1);
 	}
 	if (!key || (key.includes("+") && key !== "+")) return null;
-	return {
-		key,
-		ctrl: modifiers.has("ctrl"),
-		shift: modifiers.has("shift"),
-		alt: modifiers.has("alt"),
-		super: modifiers.has("super"),
-	};
+	let modifier = 0;
+	if (modifiers.has("shift")) modifier |= MODIFIERS.shift;
+	if (modifiers.has("alt")) modifier |= MODIFIERS.alt;
+	if (modifiers.has("ctrl")) modifier |= MODIFIERS.ctrl;
+	if (modifiers.has("super")) modifier |= MODIFIERS.super;
+	return { key, modifier };
 }
 
 /**
@@ -910,12 +951,7 @@ export function matchesKey(data: string, keyId: KeyId): boolean {
 	const parsed = parseKeyId(keyId);
 	if (!parsed) return false;
 
-	const { key, ctrl, shift, alt, super: superModifier } = parsed;
-	let modifier = 0;
-	if (shift) modifier |= MODIFIERS.shift;
-	if (alt) modifier |= MODIFIERS.alt;
-	if (ctrl) modifier |= MODIFIERS.ctrl;
-	if (superModifier) modifier |= MODIFIERS.super;
+	const { key, modifier } = parsed;
 
 	switch (key) {
 		case "escape":
@@ -1439,6 +1475,10 @@ export function parseKey(data: string): string | undefined {
 const KITTY_CSI_U_REGEX = /^\x1b\[(\d+)(?::(\d*))?(?::(\d+))?(?:;(\d+))?(?::(\d+))?u$/;
 const KITTY_PRINTABLE_ALLOWED_MODIFIERS = MODIFIERS.shift | LOCK_MASK;
 
+function isControlCodepoint(codepoint: number): boolean {
+	return codepoint < 32 || codepoint === 0x7f || (codepoint >= 0x80 && codepoint <= 0x9f);
+}
+
 /**
  * Decode a Kitty CSI-u sequence into a printable character, if applicable.
  *
@@ -1478,8 +1518,8 @@ export function decodeKittyPrintable(data: string): string | undefined {
 		effectiveCodepoint = shiftedKey;
 	}
 	effectiveCodepoint = normalizeKittyFunctionalCodepoint(effectiveCodepoint);
-	// Drop control characters or invalid codepoints.
-	if (!Number.isFinite(effectiveCodepoint) || effectiveCodepoint < 32) return undefined;
+	// Drop control characters (C0, DEL, C1) or invalid codepoints.
+	if (!Number.isFinite(effectiveCodepoint) || isControlCodepoint(effectiveCodepoint)) return undefined;
 	// Drop unmapped Kitty functional keys (F13-F35, media keys, ...).
 	if (effectiveCodepoint >= KITTY_FUNCTIONAL_PUA_START && effectiveCodepoint <= KITTY_FUNCTIONAL_PUA_END) {
 		return undefined;
@@ -1497,7 +1537,7 @@ function decodeModifyOtherKeysPrintable(data: string): string | undefined {
 	if (!parsed) return undefined;
 	const modifier = parsed.modifier & ~LOCK_MASK;
 	if ((modifier & ~MODIFIERS.shift) !== 0) return undefined;
-	if (!Number.isFinite(parsed.codepoint) || parsed.codepoint < 32) return undefined;
+	if (!Number.isFinite(parsed.codepoint) || isControlCodepoint(parsed.codepoint)) return undefined;
 
 	try {
 		return String.fromCodePoint(parsed.codepoint);

@@ -29,10 +29,39 @@ function isSupportedModelType(model: { type?: unknown }): boolean {
 	);
 }
 
-function mergeModels<TModel extends AnyModel>(baseline: readonly TModel[], dynamic: readonly TModel[]): TModel[] {
+function mergeModels<TModel extends AnyModel>(
+	baseline: readonly TModel[],
+	dynamic: readonly TModel[],
+): readonly TModel[] {
+	// Nothing to merge in (no catalog newer than the built-in one): the provider's models as they are.
+	if (dynamic.length === 0) return baseline;
 	const merged = new Map<string, TModel>();
 	for (const model of [...baseline, ...dynamic]) merged.set(`${getModelType(model)}\0${model.id}`, model);
 	return [...merged.values()];
+}
+
+function sameModels(a: readonly AnyModel[], b: readonly AnyModel[]): boolean {
+	if (a.length !== b.length) return false;
+	for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+	return true;
+}
+
+/**
+ * mergeModels(), done again only when what it merges has changed: Pi asks every provider for its models hundreds of times as
+ * it starts. The provider's models are compared one by one (they come in an array of their own each time); the dynamic ones
+ * change only by being replaced. Each caller gets an array of its own.
+ */
+function memoizedMerge<TModel extends AnyModel>(): (
+	baseline: readonly TModel[],
+	dynamic: readonly AnyModel[],
+) => TModel[] {
+	let last: { baseline: readonly TModel[]; dynamic: readonly AnyModel[]; merged: readonly TModel[] } | undefined;
+	return (baseline, dynamic) => {
+		if (!last || last.dynamic !== dynamic || !sameModels(last.baseline, baseline)) {
+			last = { baseline, dynamic, merged: mergeModels(baseline, dynamic as readonly TModel[]) };
+		}
+		return [...last.merged];
+	};
 }
 
 function parseCatalog(providerId: string, value: unknown): AnyModel[] {
@@ -72,6 +101,13 @@ function remoteModels(entry: ModelsStoreEntry | undefined, localGeneratedAt: num
 	return entry && isNewer(entry.lastModified, localGeneratedAt) ? entry.models : [];
 }
 
+/**
+ * Request one provider's catalog from pi.dev. The User-Agent carries this pi's version, and pi.dev
+ * serves the newest catalog published for a minimum version at or below it (see
+ * `scripts/model-catalog-minimum-version.mjs` and `selectModelCatalog()` in
+ * `scripts/model-catalog-protocol.ts`). So a client receives catalogs published after its release,
+ * and those catalogs must work with this client's code.
+ */
 function requestCatalog(
 	providerId: string,
 	catalogBaseUrl: string,
@@ -107,15 +143,23 @@ export function withRemoteCatalog(
 	localGeneratedAt?: number,
 ): Provider {
 	let dynamicModels: readonly AnyModel[] = [];
+	// (The chat models of the dynamic ones, kept as long as they are.)
+	let dynamicChat: { of: readonly AnyModel[]; models: readonly AnyModel[] } | undefined;
+	const dynamicChatModels = () => {
+		if (dynamicChat?.of !== dynamicModels) {
+			dynamicChat = { of: dynamicModels, models: dynamicModels.filter((model) => isModelType(model, "chat")) };
+		}
+		return dynamicChat.models;
+	};
+	const mergeChat = memoizedMerge<ReturnType<Provider["getModels"]>[number]>();
+	const mergeAll = memoizedMerge<AnyModel>();
 
 	return {
 		...provider,
-		getModels: () =>
-			mergeModels(
-				provider.getModels(),
-				dynamicModels.filter((model) => isModelType(model, "chat")),
-			),
-		getAllModels: () => mergeModels(provider.getAllModels?.() ?? provider.getModels(), dynamicModels),
+		getModels: () => mergeChat(provider.getModels(), dynamicChatModels()),
+		getAllModels: () => mergeAll(provider.getAllModels?.() ?? provider.getModels(), dynamicModels),
+		// pi.dev serves the catalog, so a stale provider login must not block or fail its refresh.
+		refreshModelsAuth: "configured",
 		refreshModels: async (context) => {
 			const stored = context.stored;
 			const restored = remoteModels(stored, localGeneratedAt).filter((model) => model.provider === provider.id);
@@ -185,6 +229,21 @@ export function withRemoteCatalog(
 }
 
 /**
+ * Rewrite a saved OpenRouter list from pi 1.7.0 or older, where `openrouter-images` meant the chat
+ * completions image API, to `openrouter-chat-images`. `openrouter-images` now means `POST /images`,
+ * so a stale list would send chat-only image models there until the next network refresh, which
+ * print mode never runs. A list saved after the rename always holds `openrouter-chat-images` models,
+ * so a list with image models but none of those is old. Remove once `MINIMUM_PI_VERSION` passes 1.7.x.
+ */
+function migrateOpenRouterChatImageApi(models: readonly AnyModel[]): readonly AnyModel[] {
+	if (!models.some((model) => model.api === "openrouter-images")) return models;
+	if (models.some((model) => model.api === "openrouter-chat-images")) return models;
+	return models.map((model) =>
+		model.api === "openrouter-images" ? { ...model, api: "openrouter-chat-images" } : model,
+	);
+}
+
+/**
  * Like `withRemoteCatalog`, but on each network refresh the catalog (built-in models plus a newer
  * pi.dev catalog) is passed through `personalize` and the result is saved. The saved entry holds
  * the personalized list, not the pi.dev catalog, and replaces the catalog, including offline.
@@ -207,7 +266,9 @@ export function withPersonalizedCatalog(
 		getModels: () => getAllModels().filter((model) => isModelType(model, "chat")),
 		getAllModels,
 		refreshModels: async (context) => {
-			const restored = (context.stored?.models ?? []).filter((model) => model.provider === provider.id);
+			const restored = migrateOpenRouterChatImageApi(
+				(context.stored?.models ?? []).filter((model) => model.provider === provider.id),
+			);
 			if (
 				!(await context.publish({
 					update: () => {
@@ -225,7 +286,7 @@ export function withPersonalizedCatalog(
 			if (response.status !== 404 && response.status !== 501) {
 				if (!response.ok) throw new Error(`Model catalog request failed for ${provider.id}: ${response.status}`);
 				const catalog = await readCatalog(provider.id, response);
-				if (isNewer(catalog.lastModified, localGeneratedAt)) remote = catalog.models;
+				if (isNewer(catalog.lastModified, localGeneratedAt)) remote = migrateOpenRouterChatImageApi(catalog.models);
 			}
 			const personalized = await personalize(mergeModels(builtinModels(), remote), context);
 			if (context.signal.aborted) return;
