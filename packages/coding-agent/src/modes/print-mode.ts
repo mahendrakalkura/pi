@@ -45,6 +45,8 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 	let session = runtimeHost.session;
 	let unsubscribe: (() => void) | undefined;
 	let unsubscribeBackpressure: (() => void) | undefined;
+	/** Why an overflow recovery during the current prompt gave up, which removes the failed reply it recovered from. */
+	let overflowRecoveryFailure: string | undefined;
 	let disposing: Promise<void> | undefined;
 	// SIGTERM/SIGHUP received so far. Only a repeated signal forces exit during disposal.
 	let signalCount = 0;
@@ -96,6 +98,9 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 		unsubscribe?.();
 		unsubscribeBackpressure?.();
 		unsubscribe = session.subscribe((event) => {
+			if (event.type === "compaction_end" && event.reason === "overflow" && !event.result && !event.willRetry) {
+				overflowRecoveryFailure = event.errorMessage ?? "Context overflow recovery was aborted";
+			}
 			if (mode === "json") {
 				writeRawStdout(`${JSON.stringify(toJsonEvent(event))}\n`);
 			}
@@ -149,34 +154,45 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 		await rebindSession();
 
 		if (initialMessage) {
+			overflowRecoveryFailure = undefined;
 			await session.prompt(initialMessage, { images: initialImages });
 		}
 
 		for (const message of messages) {
+			overflowRecoveryFailure = undefined;
 			await session.prompt(message);
 		}
 
-		if (mode === "text") {
-			const state = session.state;
-			const lastMessage = state.messages[state.messages.length - 1];
+		// The run's outcome is its last prompt's: a failed, aborted or truncated final reply, or an overflow recovery
+		// that gave up after removing the failed reply, exits 1 in both modes. JSON mode reports it in its events only.
+		const state = session.state;
+		const lastMessage = state.messages[state.messages.length - 1];
 
-			if (lastMessage?.role === "assistant") {
-				const assistantMsg = lastMessage as AssistantMessage;
-				if (assistantMsg.stopReason === "error" || assistantMsg.stopReason === "aborted") {
+		if (lastMessage?.role === "assistant") {
+			const assistantMsg = lastMessage as AssistantMessage;
+			if (assistantMsg.stopReason === "error" || assistantMsg.stopReason === "aborted") {
+				if (mode === "text") {
 					console.error(assistantMsg.errorMessage || `Request ${assistantMsg.stopReason}`);
-					exitCode = 1;
-				} else {
+				}
+				exitCode = 1;
+			} else {
+				if (mode === "text") {
 					for (const content of assistantMsg.content) {
 						if (content.type === "text") {
 							writeRawStdout(`${content.text}\n`);
 						}
 					}
-					if (assistantMsg.stopReason === "length") {
+				}
+				if (assistantMsg.stopReason === "length") {
+					if (mode === "text") {
 						console.error("Response was truncated: the model reached its output token limit.");
-						exitCode = 1;
 					}
+					exitCode = 1;
 				}
 			}
+		} else if (overflowRecoveryFailure !== undefined) {
+			if (mode === "text") console.error(overflowRecoveryFailure);
+			exitCode = 1;
 		}
 
 		return exitCode;
