@@ -356,6 +356,51 @@ describe("frames from reported changes", () => {
 		assert.deepStrictEqual([first.renders, second.renders, third.renders], [2, 2, 3]);
 	});
 
+	it("renders a repeated child again at every place it is at", () => {
+		// One Text and one Spacer at several places, in a plain container and in one nested in another.
+		const makeTree = (nested: boolean) => {
+			const separator = new Text("---", 0, 0);
+			const gap = new Spacer(1);
+			const list = new Container();
+			for (const name of ["a", "b", "c"]) {
+				list.addChild(separator);
+				list.addChild(new Text(name, 0, 0));
+				list.addChild(gap);
+			}
+			list.addChild(separator);
+			if (!nested) return { root: list, separator, gap };
+			const root = new Container();
+			root.addChild(new Text("top", 0, 0));
+			root.addChild(list);
+			root.addChild(separator);
+			return { root, separator, gap };
+		};
+		const changes: Array<(tree: ReturnType<typeof makeTree>) => void> = [
+			(tree) => tree.separator.setText("==="),
+			(tree) => tree.gap.setLines(2),
+			(tree) => tree.separator.setText("~~~"),
+			(tree) => tree.gap.setLines(0),
+		];
+		for (const nested of [false, true]) {
+			const live = makeTree(nested);
+			const expected = makeTree(nested);
+			live.root.render(10);
+			for (const [step, change] of changes.entries()) {
+				change(live);
+				change(expected);
+				const lines = live.root.render(10);
+				setChangeReportsForTest(false);
+				let want: readonly string[];
+				try {
+					want = expected.root.render(10);
+				} finally {
+					setChangeReportsForTest(true);
+				}
+				assert.deepStrictEqual(lines, want, `nested ${nested}, step ${step}`);
+			}
+		}
+	});
+
 	for (let seed = 1; seed <= 30; seed++) {
 		it(`every frame is the tree rendered from nothing (seed ${seed})`, () => {
 			const next = random(seed * 104729);

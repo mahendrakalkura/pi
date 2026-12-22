@@ -827,6 +827,8 @@ export class Container implements Component {
 	 */
 	private childReports: boolean[] = [];
 	private unreportedChildren: number[] = [];
+	/** How many times each child of `childLines` is in it: an instance can be a child at more than one place. */
+	private childCounts = new Map<Component, number>();
 	/** The children that reported a change since the last render (reportRenderChange()), up to LISTED_CHANGES. */
 	private changedChildren: Component[] = [];
 	/** The next render renders every child again: more children reported a change than are listed, or invalidate(). */
@@ -976,6 +978,8 @@ export class Container implements Component {
 			for (const child of children) setRenderOwner(child, this);
 			const childLines = renderChildLines(children, width, previous);
 			this.childReports = children.map((child) => reportsChanges(child));
+			this.childCounts = new Map();
+			for (const child of children) this.childCounts.set(child, (this.childCounts.get(child) ?? 0) + 1);
 			this.noteChildReports(shadowed);
 			return childLines;
 		}
@@ -992,12 +996,18 @@ export class Container implements Component {
 			if (index < common || count !== previousCount) tail = index;
 		}
 
-		// The children before `tail` to render again: those reported, and those that do not report their changes.
+		// The children before `tail` to render again: those reported, at every place they are at, and those that do not
+		// report their changes.
 		let again: number[] = [];
 		for (const child of changed) {
 			const index = previousChildren.lastIndexOf(child);
-			if (index === -1) dropRenderOwner(child, this);
-			else if (index < tail) again.push(index);
+			if (index === -1) {
+				dropRenderOwner(child, this);
+			} else if ((this.childCounts.get(child) ?? 1) > 1) {
+				for (let i = Math.min(index, tail - 1); i >= 0; i--) if (previousChildren[i] === child) again.push(i);
+			} else if (index < tail) {
+				again.push(index);
+			}
 		}
 		for (const index of this.unreportedChildren) {
 			if (index >= tail) break;
@@ -1039,6 +1049,14 @@ export class Container implements Component {
 			const changedSet = changed.length > 0 ? new Set(changed) : undefined;
 			const previousReports = this.childReports;
 			const reports = previousReports.slice(0, tail);
+			const counts = this.childCounts;
+			for (let i = tail; i < previousCount; i++) {
+				const child = previousChildren[i]!;
+				const left = (counts.get(child) ?? 1) - 1;
+				if (left > 0) counts.set(child, left);
+				else counts.delete(child);
+			}
+			for (let i = tail; i < count; i++) counts.set(children[i]!, (counts.get(children[i]!) ?? 0) + 1);
 			entries ??= previous.entries.slice(0, tail);
 			for (let i = tail; i < count; i++) {
 				const child = children[i]!;
