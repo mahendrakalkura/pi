@@ -1,3 +1,5 @@
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import type * as Fs from "node:fs";
 import {
 	existsSync,
@@ -53,12 +55,15 @@ afterEach(() => {
 
 const DAY_AND_AN_HOUR_S = 25 * 60 * 60;
 
+/** Field 22 of `/proc/<pid>/stat`, the start time, counted in the fields after `<pid> (<comm>) `, which start at 3. */
+const START_TIME_AFTER_COMMAND = 22 - 3;
+
+/** The start time of a process, read after the PID and the command name from `/proc/<pid>/comm`. */
 function startTime(pid: string): string {
 	const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
-	return stat
-		.slice(stat.lastIndexOf(")") + 2)
-		.split(" ")
-		.at(22 - 3) as string;
+	const prefix = `${pid === "self" ? process.pid : pid} (${comm(pid)}) `;
+	if (!stat.startsWith(prefix)) throw new Error(`/proc/${pid}/stat does not start with ${JSON.stringify(prefix)}`);
+	return stat.slice(prefix.length).split(" ")[START_TIME_AFTER_COMMAND] as string;
 }
 
 /** The command name of a process, as field 2 of `/proc/<pid>/stat` holds it between parentheses. */
@@ -210,4 +215,41 @@ describe.skipIf(process.platform !== "linux")("an output directory of another pr
 		expect(basename(dirname(path))).toMatch(new RegExp(`^pi-output-${id.pid}-[A-Za-z0-9]{6}$`));
 		expect(existsSync(join(tempRoot, name))).toBe(true);
 	});
+
+	// review-round5 R10: the command name in field 2 of /proc/<pid>/stat can hold spaces and parentheses, and a process
+	// title sets it. A parser that cut at the first `)` would read another field as the start time of such a Pi and
+	// remove its live directory.
+	it("is kept while a process whose title holds spaces and parentheses runs, and removed after it ends", async () => {
+		const title = "pi) (x) 1 2";
+		const child = spawn(
+			process.execPath,
+			["-e", `process.title = ${JSON.stringify(title)}; setInterval(() => {}, 1000);`],
+			{ stdio: "ignore" },
+		);
+		try {
+			const pid = String(child.pid);
+			await vi.waitFor(() => expect(comm(pid)).toBe(title), { timeout: 10_000 });
+			const id = identity();
+			const name = outputDir([pid, id.boot, startTime(pid), id.namespace]);
+
+			await writeOutputFile("pi-test", ".log", "output");
+
+			expect(existsSync(join(tempRoot, name))).toBe(true);
+
+			const exited = once(child, "exit");
+			child.kill("SIGKILL");
+			await exited;
+			const after = join(tempRoot, "after");
+			mkdirSync(join(after, name), { recursive: true });
+			const then = Date.now() / 1000 - DAY_AND_AN_HOUR_S;
+			utimesSync(join(after, name), then, then);
+			for (const variable of ["TMPDIR", "TEMP", "TMP"]) vi.stubEnv(variable, after);
+
+			await writeOutputFile("pi-test", ".log", "output");
+
+			expect(existsSync(join(after, name))).toBe(false);
+		} finally {
+			child.kill("SIGKILL");
+		}
+	}, 30_000);
 });
