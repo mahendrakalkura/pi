@@ -28,6 +28,11 @@ function undici(): typeof Undici {
 	return undiciModule;
 }
 let installedGlobalFetch: typeof globalThis.fetch | undefined;
+/**
+ * On Bun, the fetch for Pi's own provider requests. It is the global fetch, and it also sends a request again when a
+ * kept connection was closed under it (createBunResendingFetch). Undefined on Node, whose fetch does that itself.
+ */
+let providerFetch: typeof globalThis.fetch | undefined;
 
 export function parseHttpIdleTimeoutMs(value: unknown): number | undefined {
 	if (typeof value === "string") {
@@ -249,18 +254,33 @@ export function createBunResendingFetch(bunFetch: typeof globalThis.fetch): type
 /**
  * Bun's fetch does not use undici dispatchers (its "undici" module is a stand-in whose global dispatcher nothing
  * reads), so the idle timeout is applied by wrapping the global fetch. Bun's own idle timer already is 5 minutes, the
- * default, so with the default it is not wrapped for the timeout. The global fetch sends a request again when a kept
- * connection was closed under it (createBunResendingFetch).
+ * default, so with the default it is not wrapped for the timeout. Only Pi's own provider requests send a request again
+ * when a kept connection was closed under it (getProviderFetch()). The global fetch, which extensions use, does not,
+ * because a server can reset the connection after it processed a request, and an extension's POST would then take
+ * effect twice.
  */
 function configureBunFetch(timeoutMs: number): void {
 	const current = globalThis.fetch;
-	if (current !== originalGlobalFetch && current !== installedGlobalFetch) return;
-	const timed =
+	if (current !== originalGlobalFetch && current !== installedGlobalFetch) {
+		// Provider requests use the fetch another module installed, as other requests do.
+		providerFetch = undefined;
+		return;
+	}
+	installedGlobalFetch =
 		timeoutMs === DEFAULT_HTTP_IDLE_TIMEOUT_MS
 			? originalGlobalFetch
 			: createBunIdleTimeoutFetch(originalGlobalFetch, timeoutMs);
-	installedGlobalFetch = createBunResendingFetch(timed);
 	globalThis.fetch = installedGlobalFetch;
+	providerFetch = createBunResendingFetch(installedGlobalFetch);
+}
+
+/**
+ * The fetch for Pi's own provider requests, which ModelRuntime passes as their `fetch` option. Undefined when they use
+ * the global fetch: on Node, and when an extension replaced the global fetch after Pi installed it, so that provider
+ * requests still go through the extension's fetch.
+ */
+export function getProviderFetch(): typeof globalThis.fetch | undefined {
+	return globalThis.fetch === installedGlobalFetch ? providerFetch : undefined;
 }
 
 export function configureHttpDispatcher(timeoutMs: number = DEFAULT_HTTP_IDLE_TIMEOUT_MS): void {

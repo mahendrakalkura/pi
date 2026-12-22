@@ -1,6 +1,11 @@
 import http from "node:http";
 import net, { type AddressInfo } from "node:net";
-import type { Model } from "@earendil-works/pi-ai";
+import {
+	createAssistantMessageEventStream,
+	fauxAssistantMessage,
+	InMemoryCredentialStore,
+	type Model,
+} from "@earendil-works/pi-ai";
 import { streamSimple } from "@earendil-works/pi-ai/api/openai-completions";
 import { RUNTIME_FETCH_WRAPPER } from "@earendil-works/pi-ai/utils/request-body";
 import { normalizeContext } from "@earendil-works/pi-ai/utils/transcript";
@@ -11,7 +16,9 @@ import {
 	configureHttpDispatcher,
 	createBunIdleTimeoutFetch,
 	createBunResendingFetch,
+	getProviderFetch,
 } from "../src/core/http-dispatcher.ts";
+import { createInMemoryModelRegistry, getModelRuntime } from "./model-runtime-test-utils.ts";
 
 vi.mock("../src/config.ts", async (importOriginal) => ({
 	...(await importOriginal<typeof Config>()),
@@ -20,20 +27,30 @@ vi.mock("../src/config.ts", async (importOriginal) => ({
 
 // Stands in for Bun's fetch: http-dispatcher.ts takes the global fetch as Bun's own when it loads. A bound function
 // named "fetch" prints as native code, so pi-ai's request-body.ts takes it for the runtime's own too. It answers
-// requests to upstream.test (the model below) itself.
+// requests to upstream.test (the model below) itself, and requests to kept.test with the next step of `kept`: an answer,
+// or the reset of a kept connection the server closed before it read the request.
 const runtimeFetch = vi.hoisted(() => {
 	const nodeFetch = globalThis.fetch;
 	const inits: (RequestInit | undefined)[] = [];
+	const kept = { steps: [] as ("answer" | "reset")[], sent: 0 };
 	const record = async (input: Parameters<typeof globalThis.fetch>[0], init?: RequestInit) => {
 		inits.push(init);
-		if (String(input instanceof Request ? input.url : input).startsWith("https://upstream.test/")) {
+		const url = String(input instanceof Request ? input.url : input);
+		if (url.startsWith("https://upstream.test/")) {
 			return new Response("{}", { status: 400 });
+		}
+		if (url.startsWith("http://kept.test/")) {
+			kept.sent++;
+			if (kept.steps.shift() === "reset") {
+				throw Object.assign(new Error("The socket connection was closed unexpectedly"), { code: "ECONNRESET" });
+			}
+			return new Response("ok");
 		}
 		return nodeFetch(input, init);
 	};
 	const fetch = Object.defineProperty(record.bind(undefined), "name", { value: "fetch" });
 	globalThis.fetch = fetch as typeof globalThis.fetch;
-	return { nodeFetch, fetch, inits };
+	return { nodeFetch, fetch, inits, kept };
 });
 
 afterAll(() => {
@@ -50,8 +67,9 @@ describe("http dispatcher on Bun", () => {
 		const dispatcher = undici.getGlobalDispatcher();
 		configureHttpDispatcher();
 		expect(undici.getGlobalDispatcher()).toBe(dispatcher);
-		// (Only the wrapper that sends a request again on a closed kept connection: createBunResendingFetch.)
-		expect((globalThis.fetch as { [RUNTIME_FETCH_WRAPPER]?: unknown })[RUNTIME_FETCH_WRAPPER]).toBe(
+		expect(globalThis.fetch).toBe(runtimeFetch.fetch);
+		// (Provider requests get the wrapper that sends a request again on a closed kept connection.)
+		expect((getProviderFetch() as { [RUNTIME_FETCH_WRAPPER]?: unknown })[RUNTIME_FETCH_WRAPPER]).toBe(
 			runtimeFetch.fetch,
 		);
 		await globalThis.fetch("data:,x");
@@ -108,9 +126,84 @@ describe("http dispatcher on Bun", () => {
 		try {
 			configureHttpDispatcher(0);
 			expect(globalThis.fetch).toBe(replaced);
+			expect(getProviderFetch()).toBeUndefined();
 		} finally {
 			globalThis.fetch = runtimeFetch.fetch;
 		}
+	});
+
+	it("sends provider requests through a fetch an extension installed later", () => {
+		configureHttpDispatcher();
+		expect(getProviderFetch()).toBeDefined();
+		const replaced = async () => new Response("replaced");
+		globalThis.fetch = replaced as typeof globalThis.fetch;
+		try {
+			expect(getProviderFetch()).toBeUndefined();
+		} finally {
+			globalThis.fetch = runtimeFetch.fetch;
+		}
+		expect(getProviderFetch()).toBeDefined();
+	});
+});
+
+// review-fixports F7: the resend replaced the global fetch, so an extension's POST to a webhook or a payment API was
+// sent twice when a server reset the connection after it processed the request.
+describe("Bun fetch that sends a request again on a closed kept connection", () => {
+	afterEach(() => {
+		configureHttpDispatcher();
+		runtimeFetch.kept.steps.length = 0;
+		runtimeFetch.kept.sent = 0;
+	});
+
+	it("sends Pi's own provider requests again, and an extension's POST not", async () => {
+		configureHttpDispatcher();
+		const runtime = getModelRuntime(await createInMemoryModelRegistry(new InMemoryCredentialStore()));
+		runtime.registerProvider("kept-provider", {
+			baseUrl: "http://kept.test/v1",
+			apiKey: "test-key",
+			api: "openai-completions",
+			models: [
+				{
+					id: "kept-model",
+					name: "Kept Model",
+					reasoning: false,
+					input: ["text"],
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+					contextWindow: 100_000,
+					maxTokens: 1_000,
+				},
+			],
+			streamSimple: (_model, _context, options) => {
+				const stream = createAssistantMessageEventStream();
+				void (async () => {
+					const send = options?.fetch ?? globalThis.fetch;
+					const texts: string[] = [];
+					for (let k = 0; k < 2; k++) {
+						texts.push(await (await send("http://kept.test/v1/chat", { method: "POST", body: "{}" })).text());
+					}
+					stream.push({ type: "done", reason: "stop", message: fauxAssistantMessage(texts.join(" ")) });
+				})().catch((error: unknown) => {
+					const message = fauxAssistantMessage(String(error), { stopReason: "error" });
+					stream.push({ type: "error", reason: "error", error: { ...message, errorMessage: String(error) } });
+				});
+				return stream;
+			},
+		});
+		const model = runtime.getModel("kept-provider", "kept-model");
+		if (!model) throw new Error("kept-model is not registered");
+
+		runtimeFetch.kept.steps.push("answer", "reset", "answer");
+		const reply = await runtime.streamSimple(model, { messages: [] }).result();
+		expect(reply.content).toEqual([{ type: "text", text: "ok ok" }]);
+		expect(runtimeFetch.kept.sent).toBe(3);
+
+		runtimeFetch.kept.steps.push("answer", "reset", "answer");
+		runtimeFetch.kept.sent = 0;
+		expect(await (await globalThis.fetch("http://kept.test/hook", { method: "POST", body: "{}" })).text()).toBe("ok");
+		await expect(globalThis.fetch("http://kept.test/hook", { method: "POST", body: "{}" })).rejects.toMatchObject({
+			code: "ECONNRESET",
+		});
+		expect(runtimeFetch.kept.sent).toBe(2);
 	});
 });
 

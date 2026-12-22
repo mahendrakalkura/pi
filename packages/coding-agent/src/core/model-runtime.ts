@@ -71,6 +71,7 @@ import { getAgentDir } from "../config.ts";
 import { operationSignal, raceWithAbortSignal } from "../utils/abort.ts";
 import { AuthStorage as DefaultAuthStorage } from "./auth-storage.ts";
 import { PI_GOOGLE_AI_ULTRA_CLIENT } from "./client-identity.ts";
+import { getProviderFetch } from "./http-dispatcher.ts";
 import { ModelConfig } from "./model-config.ts";
 import { FileModelsStore, InMemoryCodingAgentModelsStore } from "./models-store.ts";
 import {
@@ -94,6 +95,9 @@ import {
 	type VirtualModelDefinition,
 	withVirtualModels,
 } from "./virtual-models.ts";
+
+/** The Amazon Bedrock API, which sends through the AWS SDK and rejects a custom fetch. */
+const BEDROCK_API = "bedrock-converse-stream";
 
 interface RegisteredVirtualModel {
 	model: Model<Api>;
@@ -744,6 +748,10 @@ export class ModelRuntime implements Models {
 			resolution.env || providerOptions.env
 				? { ...(resolution.env ?? {}), ...(providerOptions.env ?? {}) }
 				: undefined;
+		// On Bun, Pi's own provider requests are sent again after a kept connection closed under them, and an
+		// extension's requests through the global fetch are not (review-fixports F7). The AWS SDK has no fetch hook, and
+		// the Bedrock adapter rejects a custom fetch.
+		const fetch = providerOptions.fetch ?? (requestModel.api === BEDROCK_API ? undefined : getProviderFetch());
 		return {
 			provider,
 			model: requestModel,
@@ -752,6 +760,7 @@ export class ModelRuntime implements Models {
 				apiKey: providerOptions.apiKey ?? resolution.auth.apiKey,
 				headers,
 				env,
+				fetch,
 			} as Omit<TOptions, "transformHeaders"> & ProviderRequestOptions<TModel>,
 		};
 	}
