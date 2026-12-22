@@ -28,9 +28,6 @@ const BRACKETED_PASTE_END = "\x1b[201~";
 // Color and program-status OSC replies, XTVersion, and Kitty graphics replies.
 // Until their header is complete, the input may be batched legacy Alt keystrokes.
 const TERMINAL_REPLY_HEADER_PATTERN = /^\x1b(?:\](?:1[01];|4;\d{1,3};|7501;\?)|P>\||_G(?:[a-z]=\d+,)*[a-z]=\d+;)/;
-// Upstream #11383: the end of a bracketed paste can be lost (another reader on the same tty took it, or the paste
-// was cut short). A terminal writes a paste without pauses, so a paste that has had no input for this long has ended.
-const PASTE_IDLE_TIMEOUT_MS = 1000;
 // A recognized reply header waits for its terminator, also across network delays. If the terminator was lost, the
 // buffered string is dropped after this much time without input, so later keys are read again.
 const REPLY_TERMINATOR_TIMEOUT_MS = 10_000;
@@ -358,6 +355,8 @@ export class StdinBuffer extends EventEmitter<StdinBufferEventMap> {
 		// Upstream #11383: Ctrl+C always reaches the app. It ends a paste whose end sequence has not come, and drops a
 		// terminal reply whose terminator has not come; otherwise both would take it in as content. A paste or a reply
 		// never comes as a read that holds only Ctrl+C. This is not a key binding: the key is passed on, not handled.
+		// A paste has no idle limit. Over SSH or a slow link it can pause for seconds between chunks, and ending it
+		// early would turn the rest into typed keys, Enter included.
 		if (
 			(this.pasteMode || (this.buffer.length > 0 && TERMINAL_REPLY_HEADER_PATTERN.test(this.buffer))) &&
 			str.length <= MAX_KEY_SEQUENCE_LENGTH &&
@@ -395,9 +394,7 @@ export class StdinBuffer extends EventEmitter<StdinBufferEventMap> {
 				if (remaining.length > 0) {
 					this.process(remaining);
 				}
-				return;
 			}
-			this.waitForPasteEnd();
 			return;
 		}
 
@@ -433,9 +430,7 @@ export class StdinBuffer extends EventEmitter<StdinBufferEventMap> {
 				if (remaining.length > 0) {
 					this.process(remaining);
 				}
-				return;
 			}
-			this.waitForPasteEnd();
 			return;
 		}
 
@@ -474,14 +469,6 @@ export class StdinBuffer extends EventEmitter<StdinBufferEventMap> {
 				}
 			}, timeoutMs);
 		}
-	}
-
-	/** Ends the paste once it has had no input for PASTE_IDLE_TIMEOUT_MS. process() clears the timer on every chunk. */
-	private waitForPasteEnd(): void {
-		this.timeout = setTimeout(() => {
-			this.timeout = null;
-			this.endUnterminatedPaste();
-		}, PASTE_IDLE_TIMEOUT_MS);
 	}
 
 	/** End a paste whose end sequence never came, and emit what came of it as the paste. */

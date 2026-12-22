@@ -685,18 +685,26 @@ describe("StdinBuffer", () => {
 		});
 
 		// Regression tests for upstream #11383
-		it("ends a paste whose end sequence never comes after 1 s without input", (t) => {
+		it("keeps a paste that pauses for longer than a second as one paste", (t) => {
 			t.mock.timers.enable({ apis: ["setTimeout"] });
-			processInput("\x1b[200~hello");
-			t.mock.timers.tick(600);
-			processInput(" world");
-			t.mock.timers.tick(999);
-			assert.deepStrictEqual(emittedPaste, [], "each chunk restarts the wait");
-			t.mock.timers.tick(1);
-			assert.deepStrictEqual(emittedPaste, ["hello world"]);
+			processInput("\x1b[200~echo one\r");
+			t.mock.timers.tick(5000);
+			processInput("make clean\recho two\x1b[201~");
+			assert.deepStrictEqual(emittedPaste, ["echo one\rmake clean\recho two"]);
+			assert.deepStrictEqual(emittedSequences, [], "no Enter inside the paste reaches the app as a key");
 			processInput("a");
 			processInput("\r");
 			assert.deepStrictEqual(emittedSequences, ["a", "\r"]);
+		});
+
+		it("ends a paste whose end sequence never comes when Ctrl+C arrives after a pause", (t) => {
+			t.mock.timers.enable({ apis: ["setTimeout"] });
+			processInput("\x1b[200~hello");
+			t.mock.timers.tick(60_000);
+			assert.deepStrictEqual(emittedPaste, []);
+			processInput("\x03");
+			assert.deepStrictEqual(emittedPaste, ["hello"]);
+			assert.deepStrictEqual(emittedSequences, ["\x03"]);
 		});
 
 		it("passes Ctrl+C on during a paste whose end sequence has not come", () => {
