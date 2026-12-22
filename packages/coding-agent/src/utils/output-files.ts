@@ -94,21 +94,26 @@ function removeStaleOutputDirs(base: string, own: string, identity: ProcessIdent
  * Linux a PID alone does not tell: the PID may belong to a later process now, and a process in a container that shares
  * the temp directory has a PID in its own namespace that this process cannot see. So the process has ended only when
  * it ran in an earlier boot, or when it ran in this boot and PID namespace and `/proc/<pid>/stat` is missing or shows a
- * different start time. A directory of another PID namespace is kept while the boot lasts. A directory named without
- * the Linux identity, and every directory when this process cannot read its own identity, falls back to signalling
- * the PID.
+ * different start time. A directory of another PID namespace is kept while the boot lasts. A directory named with the
+ * Linux identity is kept when this process cannot read its own, because its PID may belong to a namespace this
+ * process cannot see. A directory named without the Linux identity falls back to signalling the PID.
  */
 function hasEnded(fields: string[], identity: ProcessIdentity | undefined): boolean {
 	const pid = Number(fields[0]);
 	if (!Number.isInteger(pid) || pid <= 0) return false;
-	if (!identity || fields.length !== LINUX_OUTPUT_DIR_FIELDS) return !isProcessAlive(pid);
+	if (fields.length !== LINUX_OUTPUT_DIR_FIELDS) return !isProcessAlive(pid);
+	if (!identity) return false;
 	const [, boot, start, namespace] = fields;
 	if (boot !== identity.boot) return true;
 	if (namespace !== identity.namespace) return false;
 	return readStartTime(String(pid)) !== start;
 }
 
-/** This process's identity on Linux, or undefined where `/proc` does not provide it. */
+/**
+ * This process's identity on Linux, or undefined where `/proc` does not provide it. It is undefined too when
+ * `/proc/<pid>/stat` for this process's own PID shows another process than `/proc/self/stat`: the PID namespace has no
+ * `/proc` of its own (`unshare --pid` without `--mount-proc`), so `/proc/<pid>` of another Pi in it is not that Pi.
+ */
 function readOwnIdentity(): ProcessIdentity | undefined {
 	if (process.platform !== "linux") return undefined;
 	try {
@@ -116,6 +121,7 @@ function readOwnIdentity(): ProcessIdentity | undefined {
 		const namespace = /^pid:\[(\d+)\]$/.exec(readlinkSync("/proc/self/ns/pid"))?.[1];
 		const start = readStartTime("self");
 		if (!/^[0-9a-f]+$/.test(boot) || !namespace || !start) return undefined;
+		if (readStartTime(String(process.pid)) !== start) return undefined;
 		return { boot, start, namespace };
 	} catch {
 		return undefined;

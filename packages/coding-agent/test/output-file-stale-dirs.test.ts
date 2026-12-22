@@ -1,3 +1,4 @@
+import type * as Fs from "node:fs";
 import {
 	existsSync,
 	mkdirSync,
@@ -13,6 +14,28 @@ import { basename, dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { writeOutputFile } from "../src/utils/output-files.ts";
 
+/** What /proc shows this process, changed per test: the files read through these stand in for the real ones. */
+const procfs = vi.hoisted(() => ({
+	files: new Map<string, string>(),
+	unreadable: new Set<string>(),
+}));
+
+vi.mock("node:fs", async (importOriginal) => {
+	const actual = await importOriginal<typeof Fs>();
+	const readFileSync = ((path: Fs.PathOrFileDescriptor, ...rest: unknown[]) => {
+		const file = procfs.files.get(String(path));
+		if (file !== undefined) return file;
+		return (actual.readFileSync as (...args: unknown[]) => unknown)(path, ...rest);
+	}) as typeof actual.readFileSync;
+	const readlinkSync = ((path: Fs.PathLike, ...rest: unknown[]) => {
+		if (procfs.unreadable.has(String(path))) {
+			throw Object.assign(new Error(`EACCES: permission denied, readlink '${path}'`), { code: "EACCES" });
+		}
+		return (actual.readlinkSync as (...args: unknown[]) => unknown)(path, ...rest);
+	}) as typeof actual.readlinkSync;
+	return { ...actual, readFileSync, readlinkSync };
+});
+
 let tempRoot: string;
 let made = 0;
 
@@ -22,6 +45,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+	procfs.files.clear();
+	procfs.unreadable.clear();
 	vi.unstubAllEnvs();
 	rmSync(tempRoot, { recursive: true, force: true });
 });
@@ -34,6 +59,11 @@ function startTime(pid: string): string {
 		.slice(stat.lastIndexOf(")") + 2)
 		.split(" ")
 		.at(22 - 3) as string;
+}
+
+/** The command name of a process, as field 2 of `/proc/<pid>/stat` holds it between parentheses. */
+function comm(pid: string): string {
+	return readFileSync(`/proc/${pid}/comm`, "utf8").replace(/\n$/, "");
 }
 
 /** A PID with no process: none is above the kernel's PID limit. */
@@ -127,5 +157,34 @@ describe.skipIf(process.platform !== "linux")("an output directory of another pr
 			new RegExp(`^pi-output-${id.pid}-${id.boot}-${id.start}-${id.namespace}-[A-Za-z0-9]{6}$`),
 		);
 		expect(readdirSync(tempRoot)).toEqual([basename(dirname(path))]);
+	});
+
+	// review-round5 R8: without its own identity this process signalled the PID of every directory, so a host directory
+	// whose PID a sandbox could not see was removed while its session ran.
+	it("is kept when this process cannot read its own PID namespace", async () => {
+		const id = identity();
+		const name = outputDir([id.dead, id.boot, id.start, id.namespace]);
+		procfs.unreadable.add("/proc/self/ns/pid");
+
+		const path = await writeOutputFile("pi-test", ".log", "output");
+
+		expect(basename(dirname(path))).toMatch(new RegExp(`^pi-output-${id.pid}-[A-Za-z0-9]{6}$`));
+		expect(existsSync(join(tempRoot, name))).toBe(true);
+	});
+
+	// review-round5 R8: in a PID namespace without its own /proc (`unshare --pid` without `--mount-proc`),
+	// /proc/<pid> shows a process of the parent namespace, so a live directory of this namespace counted as ended.
+	it("is kept when /proc/<pid> of this process's PID shows another process", async () => {
+		const id = identity();
+		const name = outputDir([id.pid, id.boot, id.start, id.namespace]);
+		const stat = readFileSync("/proc/self/stat", "utf8");
+		const fields = stat.slice(`${id.pid} (${comm("self")}) `.length).split(" ");
+		fields[19] = later(id.start);
+		procfs.files.set(`/proc/${id.pid}/stat`, `${id.pid} (${comm("self")}) ${fields.join(" ")}`);
+
+		const path = await writeOutputFile("pi-test", ".log", "output");
+
+		expect(basename(dirname(path))).toMatch(new RegExp(`^pi-output-${id.pid}-[A-Za-z0-9]{6}$`));
+		expect(existsSync(join(tempRoot, name))).toBe(true);
 	});
 });
