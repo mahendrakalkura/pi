@@ -159,6 +159,29 @@ describe.skipIf(process.platform !== "linux")("an output directory of another pr
 		expect(readdirSync(tempRoot)).toEqual([basename(dirname(path))]);
 	});
 
+	// review-round5 R9: a directory named `pi-output-<pid>-<random>` by fork builds before 9cca1388f5 carries no
+	// identity, so it keeps the earlier rule: kept while a process has its PID, removed a day after its last write when
+	// none has.
+	it("is kept when it is named by its PID alone and a process has that PID", async () => {
+		const id = identity();
+		const name = outputDir([id.pid]);
+
+		await writeOutputFile("pi-test", ".log", "output");
+
+		expect(existsSync(join(tempRoot, name))).toBe(true);
+	});
+
+	it("is removed when it is named by its PID alone and no process has that PID", async () => {
+		const id = identity();
+		const name = outputDir([id.dead]);
+		const fresh = outputDir([id.dead], true);
+
+		await writeOutputFile("pi-test", ".log", "output");
+
+		expect(existsSync(join(tempRoot, name))).toBe(false);
+		expect(existsSync(join(tempRoot, fresh))).toBe(true);
+	});
+
 	// review-round5 R8: without its own identity this process signalled the PID of every directory, so a host directory
 	// whose PID a sandbox could not see was removed while its session ran.
 	it("is kept when this process cannot read its own PID namespace", async () => {
