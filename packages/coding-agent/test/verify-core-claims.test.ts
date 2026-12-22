@@ -318,6 +318,78 @@ describe("abort while a prompt is still being checked", () => {
 		expect(getAssistantTexts(harness).at(-1)).toBe("answer B");
 	});
 
+	// review-round5 R2: an RPC client that saw agent_end and sent abort before agent_settled cancelled prompt B, which
+	// an input handler still held, because the abort came after the run was marked inactive.
+	it("keeps a prompt in its checks when an abort comes after agent_end and before agent_settled", async () => {
+		let inputStarted: () => void = () => {};
+		const inputStartedPromise = new Promise<void>((resolve) => {
+			inputStarted = resolve;
+		});
+		let releaseInput: () => void = () => {};
+		const inputReleased = new Promise<void>((resolve) => {
+			releaseInput = resolve;
+		});
+		let settledStarted: () => void = () => {};
+		const settledStartedPromise = new Promise<void>((resolve) => {
+			settledStarted = resolve;
+		});
+		let releaseSettled: () => void = () => {};
+		const settledReleased = new Promise<void>((resolve) => {
+			releaseSettled = resolve;
+		});
+		let settledCount = 0;
+		const harness = await createHarness({
+			extensionFactories: [
+				(pi) => {
+					pi.on("input", async (event) => {
+						if (event.text === "prompt B") {
+							inputStarted();
+							await inputReleased;
+						}
+						return { action: "continue" };
+					});
+					pi.on("agent_settled", async () => {
+						settledCount++;
+						if (settledCount !== 1) return;
+						settledStarted();
+						await settledReleased;
+					});
+				},
+			],
+		});
+		harnesses.push(harness);
+		harness.setResponses([
+			async () => {
+				await inputStartedPromise;
+				return fauxAssistantMessage("run A");
+			},
+			fauxAssistantMessage("answer B"),
+		]);
+		const dispositions: string[] = [];
+		const order: string[] = [];
+		harness.session.subscribe((event) => {
+			if (event.type === "agent_end" || event.type === "agent_settled") order.push(event.type);
+		});
+
+		const runA = harness.session.prompt("prompt A");
+		await vi.waitFor(() => expect(harness.faux.state.callCount).toBe(1));
+		const promptB = harness.session.prompt("prompt B", {
+			streamingBehavior: "followUp",
+			preflightResult: (disposition) => dispositions.push(disposition),
+		});
+		await settledStartedPromise;
+		expect(order).toEqual(["agent_end"]);
+		await harness.session.abort();
+		releaseSettled();
+		await runA;
+		releaseInput();
+		await promptB;
+
+		expect(dispositions).toEqual(["started"]);
+		expect(harness.faux.state.callCount).toBe(2);
+		expect(getAssistantTexts(harness).at(-1)).toBe("answer B");
+	});
+
 	it("still runs a prompt sent after the abort", async () => {
 		const harness = await createHarness();
 		harnesses.push(harness);

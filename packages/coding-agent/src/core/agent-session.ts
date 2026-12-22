@@ -472,8 +472,9 @@ export class AgentSession {
 	private _isAgentRunActive = false;
 	private _promptPreflightCount = 0;
 	/**
-	 * Calls of abort() made while no agent run was active, so a prompt can tell that an abort meant for it came while it
-	 * was checked. An abort made during a run is meant for that run and does not cancel a prompt in its checks.
+	 * Calls of abort() made while no agent run was active or settling, so a prompt can tell that an abort meant for it
+	 * came while it was checked. An abort made during a run is meant for that run and does not cancel a prompt in its
+	 * checks.
 	 */
 	private _abortCount = 0;
 	private _agentRunAbortRequested = false;
@@ -2941,7 +2942,9 @@ export class AgentSession {
 	async abort(): Promise<void> {
 		if (this._isAgentRunActive) {
 			this._agentRunAbortRequested = true;
-		} else {
+		} else if (!this._isEmittingAgentSettled) {
+			// An abort while the agent_settled handlers run is meant for the run that is ending, as one a client sends
+			// after agent_end and before agent_settled. It does not cancel a prompt in its checks.
 			this._abortCount++;
 		}
 		this.abortRetry();
