@@ -279,7 +279,10 @@ env -i PATH="$PATH" HOME="$HOME" mise exec node@24 -- bash ./test.sh
 # (`"anthropic.claude-haiku-4-5-20251001-v1:0"` is not a generated Bedrock model ID any more). A clean `origin/main`
 # worktree at `44c44ee21` failed the same way on Node 24, so the sync ran the rest of step 3 after `tsc`. test.sh then
 # failed the nine D83 tests above and `test/providers.test.ts` "records known direct-provider image request limits"
-# (TypeError reading `inputLimits` of the same missing model), which the clean worktree failed too.
+# (TypeError reading `inputLimits` of the same missing model), which the clean worktree failed too. The generated data
+# lists only the regional IDs (`us.`, `eu.`, `global.`), so the user chose on 2026-12-22 to fix it in the fork:
+# `fix(ai): check the Bedrock image limit on a listed Haiku 4.5 ID` points the test at
+# `global.anthropic.claude-haiku-4-5-20251001-v1:0`. Drop that commit once upstream changes the test.
 
 # 4. Extension packages, then the binary with the dotfiles extensions compiled in.
 (cd packages/coding-agent/bundle && mise exec node@24 -- npm install --no-audit --no-fund)
