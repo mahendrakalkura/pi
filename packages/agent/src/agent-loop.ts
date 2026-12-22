@@ -525,14 +525,7 @@ async function executeToolCalls(
 ): Promise<ExecutedToolCallBatch> {
 	const toolCalls = assistantMessage.content.filter((c) => c.type === "toolCall");
 	if (config.toolExecution === "sequential") {
-		return executeToolCallsSequential(
-			currentContext,
-			assistantMessage,
-			toolCalls,
-			config,
-			signal,
-			emit,
-		);
+		return executeToolCallsSequential(currentContext, assistantMessage, toolCalls, config, signal, emit);
 	}
 	// A call to a sequential tool is a barrier (upstream #11950): the calls before it finish first, it runs alone,
 	// and the calls after it start once it has finished. The calls between barriers still run in parallel, so
@@ -541,14 +534,7 @@ async function executeToolCalls(
 	let terminate = toolCalls.length > 0;
 	for (const segment of splitAtSequentialToolCalls(currentContext, toolCalls)) {
 		const execute = segment.mode === "sequential" ? executeToolCallsSequential : executeToolCallsParallel;
-		const batch = await execute(
-			currentContext,
-			assistantMessage,
-			segment.toolCalls,
-			config,
-			signal,
-			emit,
-		);
+		const batch = await execute(currentContext, assistantMessage, segment.toolCalls, config, signal, emit);
 		// No early exit on abort: later segments record an "Operation aborted" result for each call, so every call
 		// keeps a result.
 		messages.push(...batch.messages);
