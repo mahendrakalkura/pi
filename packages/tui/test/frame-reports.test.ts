@@ -356,6 +356,24 @@ describe("frames from reported changes", () => {
 		assert.deepStrictEqual([first.renders, second.renders, third.renders], [2, 2, 3]);
 	});
 
+	it("lists a child that reports again and again once", () => {
+		// Two children reporting in turn, as two tool calls streaming their arguments, take one listed place each.
+		const container = new Container();
+		const children = Array.from({ length: 10 }, (_, i) => new Counted(`line ${i}`));
+		for (const child of children) container.addChild(child);
+		container.render(20);
+		for (let i = 0; i < 100; i++) {
+			children[1]!.set(`one ${i}`);
+			children[2]!.set(`two ${i}`);
+		}
+		const lines = container.render(20);
+		assert.deepStrictEqual(lines.slice(0, 4), ["line 0", "one 99", "two 99", "line 3"]);
+		assert.deepStrictEqual(
+			children.map((child) => child.renders),
+			[1, 2, 2, 1, 1, 1, 1, 1, 1, 1],
+		);
+	});
+
 	it("takes a change reported during a container's first render", () => {
 		// Markdown that renders to nothing reports that from inside its first render, which returned a blank line.
 		const container = new Container();

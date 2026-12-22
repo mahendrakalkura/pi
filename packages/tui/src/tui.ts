@@ -830,7 +830,7 @@ export class Container implements Component {
 	/** How many times each child of `childLines` is in it: an instance can be a child at more than one place. */
 	private childCounts = new Map<Component, number>();
 	/** The children that reported a change since the last render (reportRenderChange()), up to LISTED_CHANGES. */
-	private changedChildren: Component[] = [];
+	private changedChildren = new Set<Component>();
 	/** The next render renders every child again: more children reported a change than are listed, or invalidate(). */
 	private renderAllChildren = false;
 	/** `children` was used, by which the array may have been changed: it is compared with the children rendered. */
@@ -895,8 +895,8 @@ export class Container implements Component {
 		if (this.childLines === undefined) this.renderAllChildren = true;
 		else if (!this.renderAllChildren) {
 			const changed = this.changedChildren;
-			if (changed[changed.length - 1] !== child) {
-				if (changed.length < LISTED_CHANGES) changed.push(child);
+			if (!changed.has(child)) {
+				if (changed.size < LISTED_CHANGES) changed.add(child);
 				else this.renderAllChildren = true;
 			}
 		}
@@ -925,7 +925,7 @@ export class Container implements Component {
 
 	invalidate(): void {
 		this.renderAllChildren = true;
-		this.changedChildren = [];
+		this.changedChildren = new Set();
 		for (const child of this.ownChildren()) {
 			child.invalidate?.();
 		}
@@ -971,7 +971,7 @@ export class Container implements Component {
 		const previous = this.childLines;
 		// (Reports made while this renders are for the next render.)
 		const changed = this.changedChildren;
-		if (changed.length > 0) this.changedChildren = [];
+		if (changed.size > 0) this.changedChildren = new Set();
 		const childrenUsed = this.childrenUsed;
 		this.childrenUsed = false;
 		const renderAll = this.renderAllChildren;
@@ -1049,7 +1049,6 @@ export class Container implements Component {
 			// none is taken as it was, the others are rendered.
 			const moved = new Map<Component, number>();
 			for (let i = previousCount - 1; i >= tail; i--) moved.set(previousChildren[i]!, i);
-			const changedSet = changed.length > 0 ? new Set(changed) : undefined;
 			const previousReports = this.childReports;
 			const reports = previousReports.slice(0, tail);
 			const counts = this.childCounts;
@@ -1065,7 +1064,7 @@ export class Container implements Component {
 				const child = children[i]!;
 				const from = moved.get(child);
 				if (from !== undefined) moved.delete(child);
-				if (from !== undefined && previousReports[from] === true && changedSet?.has(child) !== true) {
+				if (from !== undefined && previousReports[from] === true && !changed.has(child)) {
 					entries.push(previous.entries[from]!);
 					reports.push(true);
 					continue;
