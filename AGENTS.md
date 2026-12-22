@@ -275,6 +275,11 @@ env -i PATH="$PATH" HOME="$HOME" mise exec node@24 -- bash ./test.sh
 # at `process.kill(terminal.pid, "SIGKILL")`: the orphaned `sleep` exits between the test's `alive()` check and the
 # kill. On the laptop on 2026-12-11 it failed in 2 of 40 runs of a clean `origin/main` worktree and 1 of 40 on
 # `mahendra`, so the sync accepts it as an upstream flake.
+# On 2026-12-22, after `hydrate:model-data`, `tsc --noEmit` failed with TS2345 in `packages/ai/test/providers.test.ts`
+# (`"anthropic.claude-haiku-4-5-20251001-v1:0"` is not a generated Bedrock model ID any more). A clean `origin/main`
+# worktree at `44c44ee21` failed the same way on Node 24, so the sync ran the rest of step 3 after `tsc`. test.sh then
+# failed the nine D83 tests above and `test/providers.test.ts` "records known direct-provider image request limits"
+# (TypeError reading `inputLimits` of the same missing model), which the clean worktree failed too.
 
 # 4. Extension packages, then the binary with the dotfiles extensions compiled in.
 (cd packages/coding-agent/bundle && mise exec node@24 -- npm install --no-audit --no-fund)
