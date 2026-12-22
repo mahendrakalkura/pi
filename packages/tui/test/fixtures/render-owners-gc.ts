@@ -27,11 +27,16 @@ const liveParent = new Container();
 liveParent.addChild(liveBox);
 liveParent.render(20);
 
-// WeakRef targets remain protected until the job that created/dereferenced them ends.
-await setImmediate();
-global.gc();
-assert.equal(singleton.filter((ref) => ref.deref() !== undefined).length, 0, "singleton owner retained");
-assert.equal(shared.filter((ref) => ref.deref() !== undefined).length, 0, "shared-child owners retained");
+// WeakRef targets remain protected until the job that created/dereferenced them ends. On a busy machine one collection
+// does not always clear them, so collect a few times before failing.
+const GC_ATTEMPTS = 10;
+const retained = (refs: WeakRef<Box>[]) => refs.filter((ref) => ref.deref() !== undefined).length;
+for (let attempt = 0; attempt < GC_ATTEMPTS && retained(singleton) + retained(shared) > 0; attempt++) {
+	await setImmediate();
+	global.gc();
+}
+assert.equal(retained(singleton), 0, "singleton owner retained");
+assert.equal(retained(shared), 0, "shared-child owners retained");
 
 sharedChild.setText("updated");
 assert.deepEqual(liveParent.render(20), ["updated".padEnd(20)]);
