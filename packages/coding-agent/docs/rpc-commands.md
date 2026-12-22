@@ -485,7 +485,7 @@ If output was truncated, includes `fullOutputPath`, or `fullOutputError` with th
     "exitCode": 0,
     "cancelled": false,
     "truncated": true,
-    "fullOutputPath": "/tmp/pi-output-4242-k3J9x2/pi-bash-abc123.log"
+    "fullOutputPath": "/tmp/pi-output-4242-5f0e2a6c9b1d4e3f8a7b6c5d4e3f2a1b-1234567-4026531836-k3J9x2/pi-bash-abc123.log"
   }
 }
 ```

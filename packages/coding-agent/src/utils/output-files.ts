@@ -6,7 +6,16 @@
  */
 
 import { randomBytes } from "node:crypto";
-import { createWriteStream, mkdtempSync, readdirSync, rmSync, statSync, type WriteStream } from "node:fs";
+import {
+	createWriteStream,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	readlinkSync,
+	rmSync,
+	statSync,
+	type WriteStream,
+} from "node:fs";
 import { rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -17,32 +26,49 @@ const OUTPUT_FILE_MODE = 0o600;
 const OUTPUT_DIR_PREFIX = "pi-output-";
 /** Output directories of ended processes are removed once they are this old. */
 const STALE_OUTPUT_DIR_MS = 24 * 60 * 60 * 1000;
+/** `<pid>-<boot>-<start>-<pidns>-<random>`: the fields of a Linux output directory's name after the prefix. */
+const LINUX_OUTPUT_DIR_FIELDS = 5;
+/** The field of `/proc/<pid>/stat` that holds the process's start time, counted from 1. */
+const STAT_START_TIME_FIELD = 22;
+/** The first field of `/proc/<pid>/stat` after the command name, counted from 1. */
+const STAT_FIELD_AFTER_COMMAND = 3;
+
+/**
+ * What tells a Linux process apart from every other process that shares the temp directory: the boot, the process's
+ * start time in clock ticks since that boot (field 22 of `/proc/<pid>/stat`), and its PID namespace.
+ */
+type ProcessIdentity = { boot: string; start: string; namespace: string };
 
 /** This process's output directory, per temp directory (the temp directory can change, as in tests). */
 let outputDir: { base: string; dir: string } | undefined;
 
 /**
- * This process's output directory: `<tmp>/pi-output-<pid>-<random>`, readable only by the user. Output files are
- * not directly in the temp directory, so a command that reads `$TMPDIR/pi-bash-*` or `$TMPDIR/*` does not read the
- * file its own output is being written to, which grew without end (upstream #12516). Falls back to the temp
- * directory itself when the directory cannot be created; creating the file then reports why.
+ * This process's output directory, readable only by the user: `<tmp>/pi-output-<pid>-<boot>-<start>-<pidns>-<random>`
+ * on Linux and `<tmp>/pi-output-<pid>-<random>` elsewhere. Output files are not directly in the temp directory, so a
+ * command that reads `$TMPDIR/pi-bash-*` or `$TMPDIR/*` does not read the file its own output is being written to,
+ * which grew without end (upstream #12516). Falls back to the temp directory itself when the directory cannot be
+ * created; creating the file then reports why.
  */
 function getOutputDir(): string {
 	const base = tmpdir();
 	if (outputDir?.base === base) return outputDir.dir;
+	const identity = readOwnIdentity();
+	const name = identity
+		? `${OUTPUT_DIR_PREFIX}${process.pid}-${identity.boot}-${identity.start}-${identity.namespace}-`
+		: `${OUTPUT_DIR_PREFIX}${process.pid}-`;
 	let dir: string;
 	try {
-		dir = mkdtempSync(join(base, `${OUTPUT_DIR_PREFIX}${process.pid}-`));
+		dir = mkdtempSync(join(base, name));
 	} catch {
 		return base;
 	}
 	outputDir = { base, dir };
-	removeStaleOutputDirs(base, dir);
+	removeStaleOutputDirs(base, dir, identity);
 	return dir;
 }
 
 /** Remove output directories of processes that ended more than a day ago. Best effort. */
-function removeStaleOutputDirs(base: string, own: string): void {
+function removeStaleOutputDirs(base: string, own: string, identity: ProcessIdentity | undefined): void {
 	let names: string[];
 	try {
 		names = readdirSync(base);
@@ -52,9 +78,8 @@ function removeStaleOutputDirs(base: string, own: string): void {
 	const now = Date.now();
 	for (const name of names) {
 		if (!name.startsWith(OUTPUT_DIR_PREFIX)) continue;
-		const pid = Number(name.slice(OUTPUT_DIR_PREFIX.length).split("-")[0]);
 		const path = join(base, name);
-		if (!Number.isInteger(pid) || path === own || isProcessAlive(pid)) continue;
+		if (path === own || !hasEnded(name.slice(OUTPUT_DIR_PREFIX.length).split("-"), identity)) continue;
 		try {
 			if (now - statSync(path).mtimeMs < STALE_OUTPUT_DIR_MS) continue;
 			rmSync(path, { recursive: true, force: true });
@@ -62,6 +87,54 @@ function removeStaleOutputDirs(base: string, own: string): void {
 			// Another user's directory, or removed meanwhile.
 		}
 	}
+}
+
+/**
+ * Whether the process named by an output directory (`fields`: the name after the prefix, split at `-`) has ended. On
+ * Linux a PID alone does not tell: the PID may belong to a later process now, and a process in a container that shares
+ * the temp directory has a PID in its own namespace that this process cannot see. So the process has ended only when
+ * it ran in an earlier boot, or when it ran in this boot and PID namespace and `/proc/<pid>/stat` is missing or shows a
+ * different start time. A directory of another PID namespace is kept while the boot lasts. A directory named without
+ * the Linux identity, and every directory when this process cannot read its own identity, falls back to signalling
+ * the PID.
+ */
+function hasEnded(fields: string[], identity: ProcessIdentity | undefined): boolean {
+	const pid = Number(fields[0]);
+	if (!Number.isInteger(pid) || pid <= 0) return false;
+	if (!identity || fields.length !== LINUX_OUTPUT_DIR_FIELDS) return !isProcessAlive(pid);
+	const [, boot, start, namespace] = fields;
+	if (boot !== identity.boot) return true;
+	if (namespace !== identity.namespace) return false;
+	return readStartTime(String(pid)) !== start;
+}
+
+/** This process's identity on Linux, or undefined where `/proc` does not provide it. */
+function readOwnIdentity(): ProcessIdentity | undefined {
+	if (process.platform !== "linux") return undefined;
+	try {
+		const boot = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim().replaceAll("-", "");
+		const namespace = /^pid:\[(\d+)\]$/.exec(readlinkSync("/proc/self/ns/pid"))?.[1];
+		const start = readStartTime("self");
+		if (!/^[0-9a-f]+$/.test(boot) || !namespace || !start) return undefined;
+		return { boot, start, namespace };
+	} catch {
+		return undefined;
+	}
+}
+
+/** The start time of a process from `/proc/<pid>/stat`, or undefined when it has no entry there. */
+function readStartTime(pid: string): string | undefined {
+	let stat: string;
+	try {
+		stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+	} catch {
+		return undefined;
+	}
+	// The command name in field 2 can hold spaces and parentheses; the fields after its last `)` start at field 3.
+	return stat
+		.slice(stat.lastIndexOf(")") + 2)
+		.split(" ")
+		.at(STAT_START_TIME_FIELD - STAT_FIELD_AFTER_COMMAND);
 }
 
 function isProcessAlive(pid: number): boolean {
