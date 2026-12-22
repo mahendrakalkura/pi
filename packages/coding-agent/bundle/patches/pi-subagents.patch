@@ -1,7 +1,15 @@
 diff -ruN a/src/index.ts b/src/index.ts
---- a/src/index.ts
-+++ b/src/index.ts
-@@ -41,6 +41,7 @@
+--- a/src/index.ts	2026-12-22 14:32:06.835281792 +0530
++++ b/src/index.ts	2026-12-22 14:33:53.286644513 +0530
+@@ -15,6 +15,7 @@
+   createAgentSession,
+   DefaultResourceLoader,
+   type ExtensionAPI,
++  type ExtensionContext,
+   getAgentDir,
+   loadProjectContextFiles,
+   ModelRuntime,
+@@ -41,6 +42,7 @@
  import { createSubagentRuntime } from "#src/runtime";
  import { publishSubagentsService, unpublishSubagentsService } from "#src/service/service";
  import { SubagentsServiceAdapter } from "#src/service/service-adapter";
@@ -9,7 +17,16 @@ diff -ruN a/src/index.ts b/src/index.ts
  import { detectEnv } from "#src/session/env";
  import { resolveModel } from "#src/session/model-resolver";
  import { createExcludedPackagesStorage } from "#src/session/package-exclusions";
-@@ -73,7 +74,7 @@
+@@ -58,7 +60,7 @@
+   createUpdateRenderer,
+   createWorkspaceNoticeRenderer,
+ } from "#src/ui/notification-renderer";
+-import { SessionNavigatorHandler } from "#src/ui/session-navigator";
++import { SessionNavigatorHandler, type SessionNavigatorParams } from "#src/ui/session-navigator";
+ import { SubagentsSettingsHandler } from "#src/ui/subagents-settings";
+ 
+ export default function (pi: ExtensionAPI) {
+@@ -73,7 +75,7 @@
    const registry = new AgentTypeRegistry(() => loadCustomAgents(process.cwd()));
  
    // ---- Runtime: all mutable extension state in one place ----
@@ -18,7 +35,7 @@ diff -ruN a/src/index.ts b/src/index.ts
  
    // ---- Notification system ----
    // Owns completion nudges and live-activity cleanup. The widget detects finished
-@@ -117,7 +118,13 @@
+@@ -117,7 +119,13 @@
      io: {
        detectEnv,
        getAgentDir,
@@ -33,9 +50,90 @@ diff -ruN a/src/index.ts b/src/index.ts
        deriveSessionDir: deriveSubagentSessionDir,
        createSessionManager: (cwd, dir) => SessionManager.create(cwd, dir),
        createSettingsManager: (cwd, dir) => SdkSettingsManager.create(cwd, dir),
+@@ -267,21 +275,69 @@
+     },
+   });
+ 
+-  // ---- /subagents:sessions command ----
++  // ---- /subagents:sessions command and keyboard shortcuts ----
+ 
+   const sessionNavigator = new SessionNavigatorHandler();
+ 
++  const navigatorParams = (ctx: ExtensionContext): SessionNavigatorParams => ({
++    ui: ctx.ui,
++    agents: manager.listAgents(),
++    listAgents: () => manager.listAgents(),
++    registry,
++    cwd: ctx.cwd,
++    readFile: (path) => readFileSync(path, "utf8"),
++    sessionEntries: ctx.sessionManager.getEntries(),
++    stopAgent: (id) => manager.abort(id),
++    steerAgent: async (id, message) => {
++      const record = manager.getRecord(id);
++      if (!record) return { kind: "missing" };
++      const outcome = await record.steer(message);
++      return outcome.kind === "rejected"
++        ? { kind: "rejected", status: outcome.status }
++        : { kind: outcome.kind };
++    },
++    onSteered: (id, message) => pi.events.emit("subagents:steered", { id, message }),
++  });
++
+   pi.registerCommand("subagents:sessions", {
+-    description: "View a subagent's session transcript (read-only)",
+-    handler: async (_args, ctx) => {
+-      await sessionNavigator.handle({
+-        ui: ctx.ui,
+-        agents: manager.listAgents(),
+-        registry,
+-        cwd: ctx.cwd,
+-        readFile: (path) => readFileSync(path, "utf8"),
+-        sessionEntries: ctx.sessionManager.getEntries(),
+-      });
++    description: "View a subagent's session transcript (read-only); accepts a row number, id, or description",
++    handler: async (args, ctx) => {
++      await sessionNavigator.handle({ ...navigatorParams(ctx), query: args });
++    },
++  });
++
++  pi.registerShortcut("alt+a", {
++    description: "Open subagent session picker",
++    handler: async (ctx) => {
++      await sessionNavigator.handle(navigatorParams(ctx));
++    },
++  });
++
++  const numberShortcuts = [
++    "alt+1",
++    "alt+2",
++    "alt+3",
++    "alt+4",
++    "alt+5",
++    "alt+6",
++    "alt+7",
++    "alt+8",
++    "alt+9",
++  ] as const;
++  for (const [index, shortcut] of numberShortcuts.entries()) {
++    const number = index + 1;
++    pi.registerShortcut(shortcut, {
++      description: `Open subagent session ${number}`,
++      handler: async (ctx) => {
++        await sessionNavigator.openNumber(number, navigatorParams(ctx));
++      },
++    });
++  }
++
++  pi.registerShortcut("alt+r", {
++    description: "Reopen the last viewed subagent session",
++    handler: async (ctx) => {
++      await sessionNavigator.openLast(navigatorParams(ctx));
+     },
+   });
+ }
 diff -ruN a/src/lifecycle/create-subagent-session.ts b/src/lifecycle/create-subagent-session.ts
---- a/src/lifecycle/create-subagent-session.ts
-+++ b/src/lifecycle/create-subagent-session.ts
+--- a/src/lifecycle/create-subagent-session.ts	2026-12-22 14:32:06.835336371 +0530
++++ b/src/lifecycle/create-subagent-session.ts	2026-12-15 17:39:07.988763781 +0530
 @@ -28,6 +28,7 @@
  import { AskParentTool, type QuestionRecorder } from "#src/session/ask-parent-tool";
  import { builtinExtensionsFor } from "#src/session/builtin-extensions";
@@ -141,8 +239,8 @@ diff -ruN a/src/lifecycle/create-subagent-session.ts b/src/lifecycle/create-suba
      thinkingLevel: cfg.thinkingLevel,
    });
 diff -ruN a/src/lifecycle/parent-snapshot.ts b/src/lifecycle/parent-snapshot.ts
---- a/src/lifecycle/parent-snapshot.ts
-+++ b/src/lifecycle/parent-snapshot.ts
+--- a/src/lifecycle/parent-snapshot.ts	2026-12-22 14:32:06.835378856 +0530
++++ b/src/lifecycle/parent-snapshot.ts	2026-12-15 17:39:07.988898748 +0530
 @@ -5,7 +5,7 @@
  import type { Model } from "@earendil-works/pi-ai";
  import { buildParentContext } from "#src/session/context";
@@ -178,8 +276,8 @@ diff -ruN a/src/lifecycle/parent-snapshot.ts b/src/lifecycle/parent-snapshot.ts
      parentContext: parentContext || undefined,
      portablePrompt: buildPortablePrompt(promptOptions),
 diff -ruN a/src/runtime.ts b/src/runtime.ts
---- a/src/runtime.ts
-+++ b/src/runtime.ts
+--- a/src/runtime.ts	2026-12-22 14:32:06.835400827 +0530
++++ b/src/runtime.ts	2026-12-15 17:39:07.988981670 +0530
 @@ -42,6 +42,11 @@
     */
    private lastPromptOptions: ParentPromptOptions | undefined = undefined;
@@ -218,8 +316,8 @@ diff -ruN a/src/runtime.ts b/src/runtime.ts
 +  return new SubagentRuntime(listActiveTools, listCallableTools);
  }
 diff -ruN a/src/session/child-inline-extensions.ts b/src/session/child-inline-extensions.ts
---- a/src/session/child-inline-extensions.ts
-+++ b/src/session/child-inline-extensions.ts
+--- a/src/session/child-inline-extensions.ts	2026-12-22 14:32:06.835401737 +0530
++++ b/src/session/child-inline-extensions.ts	2026-12-15 17:39:07.989054918 +0530
 @@ -0,0 +1,42 @@
 +/**
 + * child-inline-extensions.ts - Hand a child every inline extension its parent loaded.
@@ -264,8 +362,8 @@ diff -ruN a/src/session/child-inline-extensions.ts b/src/session/child-inline-ex
 +  );
 +}
 diff -ruN a/src/session/main-session-tools.ts b/src/session/main-session-tools.ts
---- a/src/session/main-session-tools.ts
-+++ b/src/session/main-session-tools.ts
+--- a/src/session/main-session-tools.ts	2026-12-22 14:32:06.835419568 +0530
++++ b/src/session/main-session-tools.ts	2026-12-15 17:39:07.989083743 +0530
 @@ -0,0 +1,19 @@
 +/** The `tools:` entry that copies the parent's active selection at spawn. */
 +export const MAIN_SESSION_TOOLS = "*";
@@ -287,8 +385,8 @@ diff -ruN a/src/session/main-session-tools.ts b/src/session/main-session-tools.t
 +  return [...new Set([...parentTools.filter((name) => !RECURSION_GUARD_TOOLS.includes(name)), ...protocolTools])];
 +}
 diff -ruN a/src/session/prompts.ts b/src/session/prompts.ts
---- a/src/session/prompts.ts
-+++ b/src/session/prompts.ts
+--- a/src/session/prompts.ts	2026-12-22 14:32:06.835460302 +0530
++++ b/src/session/prompts.ts	2026-12-15 17:39:07.989156570 +0530
 @@ -3,6 +3,7 @@
   */
  
@@ -403,8 +501,8 @@ diff -ruN a/src/session/prompts.ts b/src/session/prompts.ts
  
  /**
 diff -ruN a/src/session/session-config.ts b/src/session/session-config.ts
---- a/src/session/session-config.ts
-+++ b/src/session/session-config.ts
+--- a/src/session/session-config.ts	2026-12-22 14:32:06.835507279 +0530
++++ b/src/session/session-config.ts	2026-12-15 17:39:07.989293851 +0530
 @@ -13,6 +13,7 @@
  import type { Model } from "@earendil-works/pi-ai";
  import type { AgentConfigLookup } from "#src/config/agent-types";
@@ -447,8 +545,8 @@ diff -ruN a/src/session/session-config.ts b/src/session/session-config.ts
    // Per-agent max turns (combined with per-call maxTurns and defaultMaxTurns by resolveTurnLimits)
    const agentMaxTurns = agentConfig.maxTurns;
 diff -ruN a/src/tools/agent-tool.ts b/src/tools/agent-tool.ts
---- a/src/tools/agent-tool.ts
-+++ b/src/tools/agent-tool.ts
+--- a/src/tools/agent-tool.ts	2026-12-22 14:32:06.835538850 +0530
++++ b/src/tools/agent-tool.ts	2026-12-15 17:39:07.989391985 +0530
 @@ -77,7 +77,7 @@
  		params: Record<string, unknown>,
  		signal: AbortSignal | undefined,
@@ -501,8 +599,8 @@ diff -ruN a/src/tools/agent-tool.ts b/src/tools/agent-tool.ts
  				),
  				inherit_context: Type.Optional(
 diff -ruN a/src/types.ts b/src/types.ts
---- a/src/types.ts
-+++ b/src/types.ts
+--- a/src/types.ts	2026-12-22 14:32:06.835565034 +0530
++++ b/src/types.ts	2026-12-15 17:39:07.989481281 +0530
 @@ -109,6 +109,8 @@
    readonly cwd: string;
    readonly model: Model<any> | undefined;
@@ -512,9 +610,970 @@ diff -ruN a/src/types.ts b/src/types.ts
    getSystemPrompt(): string;
    readonly sessionManager: {
      getSessionFile(): string | undefined;
+diff -ruN a/src/ui/session-navigation.ts b/src/ui/session-navigation.ts
+--- a/src/ui/session-navigation.ts	2026-11-20 09:19:36.391339640 +0530
++++ b/src/ui/session-navigation.ts	2026-12-22 14:40:56.681384473 +0530
+@@ -14,7 +14,7 @@
+ 
+ import { buildSessionContext, parseSessionEntries, type SessionEntry, type ToolDefinition } from "@earendil-works/pi-coding-agent";
+ import type { AgentConfigLookup } from "#src/config/agent-types";
+-import { isRunningStatus, type SubagentStatus } from "#src/lifecycle/subagent-state";
++import { isActiveStatus, isRunningStatus, type SubagentStatus } from "#src/lifecycle/subagent-state";
+ import type { PersistedRunSummary } from "#src/persisted-record";
+ import type { AgentSessionEvent, SessionMessage, SubagentType } from "#src/types";
+ import { formatRunDuration, getDisplayName, getPromptModeLabel, type ModelIdentity, type RunTiming } from "#src/ui/display";
+@@ -54,8 +54,20 @@
+  * the retention sweep, but the record and its transcript pointer survive).
+  */
+ export type NavigationEntry =
+-  | { readonly kind: "live"; readonly label: string; readonly heading: EntryHeading; readonly record: NavigableSubagent }
+-  | { readonly kind: "snapshot"; readonly label: string; readonly heading: EntryHeading; readonly outputFile: string };
++  | {
++      readonly kind: "live";
++      readonly id: string;
++      readonly label: string;
++      readonly heading: EntryHeading;
++      readonly record: NavigableSubagent;
++    }
++  | {
++      readonly kind: "snapshot";
++      readonly id: string;
++      readonly label: string;
++      readonly heading: EntryHeading;
++      readonly outputFile: string;
++    };
+ 
+ /** Who produced a transcript, for the pane's header. Fixed for the life of the entry. */
+ export interface EntryHeading {
+@@ -106,7 +118,11 @@
+  * Label every navigable subagent for the picker: records with a live session
+  * source their transcript in-memory (`live`); records whose session the
+  * retention sweep released but which retain a transcript pointer source it from
+- * disk (`snapshot`). Records with neither are not navigable. Live entries first.
++ * disk (`snapshot`). Records with neither are not navigable.
++ *
++ * Active agents come first, running before queued, so the numbered rows and the
++ * `alt+1` to `alt+9` shortcuts match `/stop`'s numbering while any agent is
++ * active. Remaining live agents follow, then snapshots.
+  *
+  * `persisted` carries the runs the parent session recorded, which outlive the
+  * manager's records across a `/reload` or `/resume`. One the manager no longer
+@@ -122,19 +138,143 @@
+   const snapshots: NavigationEntry[] = [];
+   for (const record of agents) {
+     const heading = buildHeading(record, registry);
+-    if (record.isSessionReady()) {
+-      live.push({ kind: "live", record, heading, label: buildLabel(record, registry) });
++    if (record.isSessionReady() || isActiveStatus(record.status)) {
++      live.push({ kind: "live", id: record.id, record, heading, label: buildLabel(record, registry) });
+     } else if (record.outputFile) {
+-      snapshots.push({ kind: "snapshot", outputFile: record.outputFile, heading, label: buildLabel(record, registry, true) });
++      snapshots.push({
++        kind: "snapshot",
++        id: record.id,
++        outputFile: record.outputFile,
++        heading,
++        label: buildLabel(record, registry, true),
++      });
+     }
+   }
+   const held = new Set(agents.map((record) => record.id));
+   for (const run of persisted) {
+     if (held.has(run.id) || !run.outputFile) continue;
+     const label = buildLabel(run, registry, true);
+-    snapshots.push({ kind: "snapshot", outputFile: run.outputFile, heading: buildHeading(run, registry), label });
++    snapshots.push({
++      kind: "snapshot",
++      id: run.id,
++      outputFile: run.outputFile,
++      heading: buildHeading(run, registry),
++      label,
++    });
++  }
++  const running = live.filter((entry) => entry.kind === "live" && entry.record.status === "running");
++  const queued = live.filter((entry) => entry.kind === "live" && entry.record.status === "queued");
++  const rest = live.filter((entry) => entry.kind === "live" && entry.record.status !== "running" && entry.record.status !== "queued");
++  return [...running, ...queued, ...rest, ...snapshots];
++}
++
++/** The identity a transcript keeps across numbering, cycling and the last-viewed slot. */
++export function entryId(entry: NavigationEntry): string {
++  return entry.id;
++}
++
++/** The 1-based entry an `alt+N` shortcut or `/subagents:sessions <N>` names, if it exists. */
++export function navigationEntryByNumber(
++  entries: readonly NavigationEntry[],
++  number: number,
++): NavigationEntry | undefined {
++  if (!Number.isInteger(number) || number < 1) return undefined;
++  return entries[number - 1];
++}
++
++/**
++ * Resolve a command argument: a number picks that numbered row; any other text
++ * matches an exact id, a unique id prefix, or a unique case-insensitive
++ * description substring.
++ */
++export function resolveNavigationQuery(
++  entries: readonly NavigationEntry[],
++  query: string,
++): { entry: NavigationEntry } | { error: string } {
++  const needle = query.trim();
++  if (!needle) return { error: "Empty session target." };
++  if (/^\d+$/.test(needle)) {
++    const entry = navigationEntryByNumber(entries, Number(needle));
++    return entry ? { entry } : { error: `No subagent #${needle} (${entries.length} sessions).` };
++  }
++
++  const lower = needle.toLowerCase();
++  const exact = entries.find((entry) => entry.id.toLowerCase() === lower);
++  if (exact) return { entry: exact };
++
++  const byPrefix = entries.filter((entry) => entry.id.toLowerCase().startsWith(lower));
++  if (byPrefix.length === 1) return { entry: byPrefix[0] };
++  if (byPrefix.length > 1) {
++    return { error: `Multiple subagents match "${needle}". Use a number or /subagents:sessions to pick.` };
++  }
++
++  const byDescription = entries.filter((entry) => entry.heading.description.toLowerCase().includes(lower));
++  if (byDescription.length === 1) return { entry: byDescription[0] };
++  if (byDescription.length > 1) {
++    return { error: `Multiple subagents match "${needle}". Use a number or /subagents:sessions to pick.` };
++  }
++  return { error: `No subagent matches "${needle}".` };
++}
++
++/**
++ * The entry `delta` positions away from `currentId`, wrapping at both ends.
++ * A missing current id enters the list from the matching end.
++ */
++export function stepNavigation(
++  entries: readonly NavigationEntry[],
++  currentId: string | undefined,
++  delta: 1 | -1,
++): NavigationEntry | undefined {
++  if (entries.length === 0) return undefined;
++  const current = entries.findIndex((entry) => entry.id === currentId);
++  const start = current === -1 ? (delta > 0 ? -1 : 0) : current;
++  const next = (start + delta + entries.length) % entries.length;
++  return entries[next];
++}
++
++/** The entry that last opened for viewing, matched by id first and transcript path second. */
++export function findLastViewedEntry(
++  entries: readonly NavigationEntry[],
++  last: { readonly id?: string; readonly outputFile?: string },
++): NavigationEntry | undefined {
++  if (last.id) {
++    const byId = entries.find((entry) => entry.id === last.id);
++    if (byId) return byId;
++  }
++  if (!last.outputFile) return undefined;
++  return entries.find((entry) =>
++    entry.kind === "live" ? entry.record.outputFile === last.outputFile : entry.outputFile === last.outputFile,
++  );
++}
++
++const CSI_ESCAPE = /\u001b\[[0-?]*[ -/]*[@-~]/g;
++const OSC_ESCAPE = /\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g;
++const TWO_CHAR_ESCAPE = /\u001b[@-Z\\-_]/g;
++
++/** A rendered row with terminal styling and hyperlink targets removed, for plain-text search. */
++export function plainRow(row: string): string {
++  return row.replace(OSC_ESCAPE, "").replace(CSI_ESCAPE, "").replace(TWO_CHAR_ESCAPE, "");
++}
++
++/**
++ * The row of a transcript matching `query` from `fromRow` in `direction`,
++ * wrapping around the end. Matching is case-insensitive over styled-off text.
++ */
++export function findTextRow(
++  rows: readonly string[],
++  query: string,
++  fromRow: number,
++  direction: 1 | -1,
++): number | undefined {
++  const needle = query.toLowerCase();
++  if (!needle || rows.length === 0) return undefined;
++  const count = rows.length;
++  const normalized = ((fromRow % count) + count) % count;
++  for (let offset = 0; offset < count; offset++) {
++    const row = (((normalized + direction * offset) % count) + count) % count;
++    if (plainRow(rows[row]).toLowerCase().includes(needle)) return row;
+   }
+-  return [...live, ...snapshots];
++  return undefined;
+ }
+ 
+ /**
+diff -ruN a/src/ui/session-navigator.ts b/src/ui/session-navigator.ts
+--- a/src/ui/session-navigator.ts	2026-11-20 09:19:36.392619820 +0530
++++ b/src/ui/session-navigator.ts	2026-12-22 14:33:39.563886275 +0530
+@@ -3,21 +3,25 @@
+  * read its transcript through Pi's own per-entry session components.
+  *
+  * SDK/TUI consumer half of native session navigation. The unit-testable core
+- * (selection, sourcing) lives in `session-navigation.ts`; this module wires that
+- * core to the command picker and a read-only scrollable pane, and owns the
+- * renderer — it mounts Pi's interactive components (`AssistantMessageComponent`,
+- * `ToolExecutionComponent`, …) into a `Container`, mirroring Pi's own
+- * `renderSessionContext` mapping. Rendering lives here, not in the pure module,
+- * because the components require a `TUI`, `cwd`, and markdown theme.
++ * (selection, numbering, cycling, search) lives in `session-navigation.ts`; this
++ * module wires that core to the command picker and a read-only scrollable pane,
++ * and owns the renderer — it mounts Pi's interactive components
++ * (`AssistantMessageComponent`, `ToolExecutionComponent`, …) into a `Container`,
++ * mirroring Pi's own `renderSessionContext` mapping. Rendering lives here, not in
++ * the pure module, because the components require a `TUI`, `cwd`, and markdown
++ * theme.
+  *
+  * Its chrome is two labeled rules in the style of Pi's editor border: the top
+  * names the agent, its task, model, and thinking level; the bottom carries the
+- * scroll position and key hints. Both take the thinking level's border colour,
+- * read from the source on every render, so a live child's change repaints them.
++ * scroll position, view state and key hints. Both take the thinking level's
++ * border colour, read from the source on every render, so a live child's change
++ * repaints them.
+  *
+- * The pane is strictly read-only — steering stays in the `steer_subagent` tool
+- * and the widget. It consumes a `TranscriptSource`, so a released agent's disk
+- * snapshot (`fileSnapshotSource`) swaps in without touching the renderer or the pane.
++ * The pane is read-only toward the agent's conversation — steering stays in the
++ * `steer_subagent` tool — but `s` stops the viewed live agent and `i` opens a
++ * single-line steer prompt, both through callbacks the extension supplies. `t`
++ * toggles tool-output expansion, `f` toggles following new output, `/` searches
++ * the rendered rows, and `[`/`]` cycle to the neighbouring transcript.
+  *
+  * In regular mode it mounts through `ui.custom`'s non-overlay path deliberately:
+  * Pi's regular-mode renderer composites overlays into the buffer that backs
+@@ -32,6 +36,7 @@
+ import { getMarkdownTheme } from "@earendil-works/pi-coding-agent";
+ import {
+   type Component,
++  Input,
+   type Keybinding,
+   type KeyId,
+   type MarkdownTheme,
+@@ -48,18 +53,24 @@
+ import { formatModel, type ModelIdentity, type Theme } from "#src/ui/display";
+ import { labeledRule } from "#src/ui/labeled-rule";
+ import {
++  entryId,
+   type EntryHeading,
+   fileSnapshotSource,
++  findLastViewedEntry,
+   listNavigableAgents,
+   liveSource,
+   type NavigableSubagent,
++  type NavigationEntry,
++  navigationEntryByNumber,
++  resolveNavigationQuery,
++  stepNavigation,
+   type TranscriptSource,
+ } from "#src/ui/session-navigation";
+ import { TranscriptContent } from "#src/ui/transcript-content";
+ 
+ // ─────────────────────────────────────────────────────────────────────────────
+ 
+-/** Chrome lines: the header rule and the footer rule. The pane sits on Pi's own chrome, so it needs no frame. */
++/** Chrome lines: the header rule and the footer rule (or the active input line). */
+ const CHROME_LINES = 2;
+ const MIN_VIEWPORT = 3;
+ const VIEWPORT_HEIGHT_PCT = 70;
+@@ -82,6 +93,9 @@
+ /** What the mode probe mounts: nothing, since it closes before Pi would mount it. */
+ const NOTHING: Component = { render: () => [], invalidate: () => {} };
+ 
++/** Keys 1 to 9 that jump straight to a numbered agent from the pane. */
++const NUMBER_KEYS = [1, 2, 3, 4, 5, 6, 7, 8, 9] as const;
++
+ /**
+  * The pane's theme: the shared narrow `Theme` plus the one method only the pane
+  * needs. Pi's own `Theme` satisfies it; the widening stays here so the other
+@@ -122,10 +136,19 @@
+   overlayOptions?: OverlayOptions;
+ }
+ 
++/** The outcome of steering from the pane. */
++export type PaneSteerResult =
++  | { kind: "buffered" }
++  | { kind: "delivered" }
++  | { kind: "missing" }
++  | { kind: "rejected"; status: string };
++
+ /** Parameters for one `/subagents:sessions` invocation. */
+ export interface SessionNavigatorParams {
+   ui: SessionNavigatorUI;
+   agents: readonly NavigableSubagent[];
++  /** Fresh agent list for cycling and direct jumps while the pane runs. */
++  listAgents?: () => readonly NavigableSubagent[];
+   registry: AgentConfigLookup;
+   /** Working directory for tool-call rendering (relative path display). */
+   cwd: string;
+@@ -133,6 +156,30 @@
+   readFile: (path: string) => string;
+   /** The parent session's entries, whose run records outlive the manager's. */
+   sessionEntries: readonly SessionEntryLike[];
++  /** Optional command argument: a row number, an agent ID, or a description fragment. */
++  query?: string;
++  /** Stops a live agent; the manager handles queued agents too. */
++  stopAgent?: (id: string) => boolean;
++  /** Sends a steering message to a live agent. */
++  steerAgent?: (id: string, message: string) => Promise<PaneSteerResult>;
++  /** Notifies listeners that a steer message was buffered or delivered. */
++  onSteered?: (id: string, message: string) => void;
++}
++
++/** What the pane asks the handler to do next: close or move to another transcript. */
++export type ViewerOutcome =
++  | { kind: "close" }
++  | { kind: "next" }
++  | { kind: "previous" }
++  | { kind: "number"; number: number };
++
++/** Callbacks bound to the transcript currently on screen. */
++export interface PaneActions {
++  readonly live: boolean;
++  notify(message: string, level: "info" | "warning" | "error"): void;
++  stop(): boolean | undefined;
++  steer(message: string): Promise<PaneSteerResult | undefined>;
++  steered(message: string): void;
+ }
+ 
+ /** How a scroll move treats following new output; by default it follows when it lands on the bottom. */
+@@ -140,6 +187,12 @@
+   follow?: boolean;
+ }
+ 
++/** The single-line prompt the pane shows instead of its footer rule. */
++interface ActiveInput {
++  readonly kind: "search" | "steer";
++  readonly component: Input;
++}
++
+ /** Options for the read-only transcript pane. */
+ export interface TranscriptPaneOptions {
+   tui: TUI;
+@@ -149,49 +202,170 @@
+   source: TranscriptSource;
+   /** Who produced the transcript, named in the header rule. */
+   heading: EntryHeading;
+-  done: (result: undefined) => void;
++  /** Zero-based position among the navigable entries, and how many there are. */
++  index: number;
++  count: number;
++  actions: PaneActions;
++  done: (result: ViewerOutcome) => void;
+   cwd: string;
+   markdownTheme: MarkdownTheme;
+ }
+ 
+ /**
+- * Handler for the `/subagents:sessions` slash command.
++ * Handler for the `/subagents:sessions` slash command, the subagents keyboard
++ * shortcuts, and direct numbered opens.
+  *
+  * Lists navigable subagents, lets the operator pick one, and opens its transcript
+- * read-only. Receives the agent snapshot (`manager.listAgents()`) rather than the
+- * manager, so it stays a reactive consumer with no inbound call into the core.
+- * The session's entries add the runs it recorded that the manager no longer
+- * holds, such as those from before a `/reload`.
++ * in a loop that can cycle to the next or previous transcript without leaving
++ * the handler. Receives the agent snapshot (`manager.listAgents()`) rather than
++ * the manager, so it stays a reactive consumer with no inbound call into the
++ * core. The session's entries add the runs it recorded that the manager no
++ * longer holds, such as those from before a `/reload`.
+  */
+ export class SessionNavigatorHandler {
+-  async handle({ ui, agents, registry, cwd, readFile, sessionEntries }: SessionNavigatorParams): Promise<void> {
+-    const entries = listNavigableAgents(agents, registry, readPersistedRuns(sessionEntries));
++  /** The last transcript opened, for `alt+r`. */
++  private lastViewed: { id?: string; outputFile?: string } | undefined;
++
++  async handle(params: SessionNavigatorParams): Promise<void> {
++    const entries = this.entries(params);
+     if (entries.length === 0) {
+-      ui.notify("No subagent sessions to view.", "info");
++      params.ui.notify("No subagent sessions to view.", "info");
++      return;
++    }
++
++    const query = params.query?.trim() ?? "";
++    if (query) {
++      const resolved = resolveNavigationQuery(entries, query);
++      if ("error" in resolved) {
++        params.ui.notify(resolved.error, "warning");
++        return;
++      }
++      await this.view(resolved.entry, params);
+       return;
+     }
+ 
+-    const choice = await ui.select(
++    const choice = await params.ui.select(
+       "Subagent sessions",
+-      entries.map((entry) => entry.label),
++      entries.map((entry, index) => `${index + 1}. ${entry.label}`),
+     );
+-    const entry = entries.find((candidate) => candidate.label === choice);
+-    if (!entry) return;
++    if (!choice) return;
++    const picked = entries.find((_, index) => `${index + 1}. ${entries[index].label}` === choice);
++    if (!picked) return;
++    await this.view(picked, params);
++  }
++
++  /** Open the numbered entry directly, as `alt+N` does. */
++  async openNumber(number: number, params: SessionNavigatorParams): Promise<void> {
++    const entries = this.entries(params);
++    if (entries.length === 0) {
++      params.ui.notify("No subagent sessions to view.", "info");
++      return;
++    }
++    const entry = navigationEntryByNumber(entries, number);
++    if (!entry) {
++      params.ui.notify(`No subagent #${number} (${entries.length} sessions).`, "warning");
++      return;
++    }
++    await this.view(entry, params);
++  }
++
++  /** Reopen the last transcript viewed, as `alt+r` does. */
++  async openLast(params: SessionNavigatorParams): Promise<void> {
++    const entries = this.entries(params);
++    const entry = this.lastViewed ? findLastViewedEntry(entries, this.lastViewed) : undefined;
++    if (!entry) {
++      params.ui.notify(entries.length === 0 ? "No subagent sessions to view." : "No previously viewed subagent session.", "info");
++      return;
++    }
++    await this.view(entry, params);
++  }
+ 
+-    let source: TranscriptSource;
++  // ---- Private ----
++
++  private entries(params: SessionNavigatorParams): NavigationEntry[] {
++    const agents = params.listAgents?.() ?? params.agents;
++    return listNavigableAgents(agents, params.registry, readPersistedRuns(params.sessionEntries));
++  }
++
++  private remember(entry: NavigationEntry): void {
++    this.lastViewed = {
++      id: entry.id,
++      outputFile: entry.kind === "live" ? entry.record.outputFile : entry.outputFile,
++    };
++  }
++
++  private sourceFor(entry: NavigationEntry, params: SessionNavigatorParams): TranscriptSource | undefined {
+     try {
+-      source = entry.kind === "live" ? liveSource(entry.record) : fileSnapshotSource(entry.outputFile, readFile);
++      return entry.kind === "live" ? liveSource(entry.record) : fileSnapshotSource(entry.outputFile, params.readFile);
+     } catch {
+-      ui.notify("Could not read the session transcript file.", "error");
+-      return;
++      params.ui.notify("Could not read the session transcript file.", "error");
++      return undefined;
++    }
++  }
++
++  private actionsFor(entry: NavigationEntry, params: SessionNavigatorParams): PaneActions {
++    const liveId = entry.kind === "live" ? entry.id : undefined;
++    return {
++      live: liveId !== undefined,
++      notify: (message, level) => params.ui.notify(message, level),
++      stop: () => (liveId === undefined ? undefined : params.stopAgent?.(liveId)),
++      steer: (message) =>
++        liveId === undefined ? Promise.resolve(undefined) : (params.steerAgent?.(liveId, message) ?? Promise.resolve(undefined)),
++      steered: (message) => {
++        if (liveId !== undefined) params.onSteered?.(liveId, message);
++      },
++    };
++  }
++
++  /** Mount the pane for one entry and follow whatever navigation outcome it returns. */
++  private async view(start: NavigationEntry, params: SessionNavigatorParams): Promise<void> {
++    let entry = start;
++    for (;;) {
++      this.remember(entry);
++      const source = this.sourceFor(entry, params);
++      if (!source) return;
++
++      const current = this.entries(params);
++      const position = current.findIndex((candidate) => entryId(candidate) === entryId(entry));
++      const index = position === -1 ? 0 : position;
++      const count = Math.max(1, current.length);
++      const actions = this.actionsFor(entry, params);
++      const markdownTheme = getMarkdownTheme();
++      const mode = await probeTuiMode(params.ui);
++      const outcome = await params.ui.custom<ViewerOutcome>(
++        (tui, theme, keys, done) =>
++          new TranscriptPane({
++            tui,
++            theme,
++            keys,
++            source,
++            heading: entry.heading,
++            index,
++            count,
++            actions,
++            done,
++            cwd: params.cwd,
++            markdownTheme,
++          }),
++        viewerMountOptions(mode),
++      );
++      if (!outcome || outcome.kind === "close") return;
++
++      const fresh = this.entries(params);
++      if (outcome.kind === "number") {
++        const target = navigationEntryByNumber(fresh, outcome.number);
++        if (!target) {
++          params.ui.notify(`No subagent #${outcome.number} (${fresh.length} sessions).`, "warning");
++          continue;
++        }
++        entry = target;
++        continue;
++      }
++
++      const next = stepNavigation(fresh, entry.id, outcome.kind === "next" ? 1 : -1);
++      if (!next) return;
++      entry = next;
+     }
+-    const markdownTheme = getMarkdownTheme();
+-    const mode = await probeTuiMode(ui);
+-    await ui.custom<undefined>(
+-      (tui, theme, keys, done) =>
+-        new TranscriptPane({ tui, theme, keys, source, heading: entry.heading, done, cwd, markdownTheme }),
+-      viewerMountOptions(mode),
+-    );
+   }
+ }
+ 
+@@ -227,23 +401,48 @@
+   private autoScroll = true;
+   private unsubscribe: (() => void) | undefined;
+   private closed = false;
++  /** A pending `g` of the `gg` top-of-transcript chord. */
++  private awaitingG = false;
++  /** The active single-line prompt, if one is open. */
++  private input: ActiveInput | undefined;
++  private searchQuery: string | undefined;
++  private searchMatchRow: number | undefined;
++  private statusNote: string | undefined;
+ 
+   private readonly tui: TUI;
+   private readonly theme: TranscriptTheme;
+   private readonly keys: PaneKeys;
+   private readonly source: TranscriptSource;
+   private readonly heading: EntryHeading;
+-  private readonly done: (result: undefined) => void;
++  private readonly index: number;
++  private readonly count: number;
++  private readonly actions: PaneActions;
++  private readonly done: (result: ViewerOutcome) => void;
+   private readonly content: TranscriptContent;
+   /** Width the host last rendered at; input must use the same layout. */
+   private renderedWidth: number | undefined;
+ 
+-  constructor({ tui, theme, keys, source, heading, done, cwd, markdownTheme }: TranscriptPaneOptions) {
++  constructor({
++    tui,
++    theme,
++    keys,
++    source,
++    heading,
++    index,
++    count,
++    actions,
++    done,
++    cwd,
++    markdownTheme,
++  }: TranscriptPaneOptions) {
+     this.tui = tui;
+     this.theme = theme;
+     this.keys = keys;
+     this.source = source;
+     this.heading = heading;
++    this.index = index;
++    this.count = count;
++    this.actions = actions;
+     this.done = done;
+     this.content = new TranscriptContent({ tui, cwd, markdownTheme, source });
+     this.unsubscribe = source.subscribe((event) => {
+@@ -254,12 +453,34 @@
+   }
+ 
+   handleInput(data: string): void {
++    if (this.input) {
++      this.input.component.handleInput(data);
++      this.tui.requestRender();
++      return;
++    }
++
++    // A pending `g` starts the `gg` chord unless the second key is `g`.
++    if (this.awaitingG) {
++      this.awaitingG = false;
++      if (matchesKey(data, "g")) {
++        this.scrollTo(0, { follow: false });
++        return;
++      }
++    }
++
+     if (matchesKey(data, "escape") || matchesKey(data, "q")) {
+-      this.closed = true;
+-      this.done(undefined);
++      this.close();
+       return;
+     }
+ 
++    for (const number of NUMBER_KEYS) {
++      if (matchesKey(data, `alt+${number}` as KeyId)) {
++        this.closed = true;
++        this.done({ kind: "number", number });
++        return;
++      }
++    }
++
+     const { viewportHeight } = this.scrollBounds(this.inputWidth());
+ 
+     if (matchesKey(data, "up") || matchesKey(data, "k")) {
+@@ -274,6 +495,28 @@
+       this.scrollTo(0, { follow: false });
+     } else if (this.keys.matches(data, "tui.altScreen.bottom")) {
+       this.scrollTo(Number.POSITIVE_INFINITY);
++    } else if (matchesKey(data, "g")) {
++      this.awaitingG = true;
++    } else if (matchesKey(data, "shift+g") || data === "G") {
++      this.scrollTo(Number.POSITIVE_INFINITY);
++    } else if (matchesKey(data, "[")) {
++      this.moveTo("previous");
++    } else if (matchesKey(data, "]")) {
++      this.moveTo("next");
++    } else if (matchesKey(data, "/")) {
++      this.openSearch();
++    } else if (matchesKey(data, "n")) {
++      this.nextMatch(1);
++    } else if (matchesKey(data, "shift+n") || data === "N") {
++      this.nextMatch(-1);
++    } else if (matchesKey(data, "f")) {
++      this.toggleFollow();
++    } else if (matchesKey(data, "t")) {
++      this.content.setToolsExpanded(!this.content.toolsAreExpanded());
++    } else if (matchesKey(data, "s")) {
++      this.stopViewed();
++    } else if (matchesKey(data, "i")) {
++      this.openSteer();
+     }
+   }
+ 
+@@ -303,13 +546,22 @@
+     const visible = this.content.slice(width, visibleStart, viewportHeight);
+     for (let i = 0; i < viewportHeight; i++) lines.push(fit(visible[i] ?? ""));
+ 
+-    const scrollPct =
+-      totalLines <= viewportHeight
+-        ? "100%"
+-        : `${Math.round(((visibleStart + viewportHeight) / totalLines) * 100)}%`;
+-    const position = th.fg("dim", `${totalLines} lines · ${scrollPct}`);
+-    const hints = th.fg("dim", this.footerHint());
+-    lines.push(labeledRule(width, paint, [position], [hints]));
++    if (this.input) {
++      lines.push(fit(this.input.component.render(width)[0] ?? ""));
++    } else {
++      const scrollPct =
++        totalLines <= viewportHeight
++          ? "100%"
++          : `${Math.round(((visibleStart + viewportHeight) / totalLines) * 100)}%`;
++      lines.push(
++        labeledRule(
++          width,
++          paint,
++          this.footerLeft(totalLines, scrollPct),
++          this.footerRight(),
++        ),
++      );
++    }
+ 
+     return lines;
+   }
+@@ -329,15 +581,183 @@
+ 
+   // ---- Private ----
+ 
++  private close(): void {
++    this.closed = true;
++    this.done({ kind: "close" });
++  }
++
++  private moveTo(direction: "next" | "previous"): void {
++    this.closed = true;
++    this.done({ kind: direction });
++  }
++
++  private toggleFollow(): void {
++    if (this.autoScroll) {
++      this.scrollOffset = Math.min(this.scrollOffset, this.scrollBounds(this.inputWidth()).maxScroll);
++      this.autoScroll = false;
++      return;
++    }
++    this.scrollTo(Number.POSITIVE_INFINITY);
++  }
++
++  private stopViewed(): void {
++    if (!this.actions.live) {
++      this.actions.notify("This transcript is a released snapshot; it cannot be stopped.", "warning");
++      return;
++    }
++    const stopped = this.actions.stop();
++    if (stopped === undefined) {
++      this.actions.notify("Agent is no longer available.", "warning");
++    } else if (!stopped) {
++      this.actions.notify("Agent is not running.", "info");
++    } else {
++      this.actions.notify("Stopped agent.", "info");
++    }
++  }
++
++  private openSteer(): void {
++    if (!this.actions.live) {
++      this.actions.notify("This transcript is a released snapshot; it cannot be steered.", "warning");
++      return;
++    }
++    const input = new Input({ prompt: "Steer: ", placeholder: "message for the running agent" });
++    input.focused = true;
++    input.onEscape = () => {
++      this.input = undefined;
++      this.tui.requestRender();
++    };
++    input.onSubmit = (value) => {
++      this.input = undefined;
++      const message = value.trim();
++      if (message) void this.submitSteer(message);
++      this.tui.requestRender();
++    };
++    this.input = { kind: "steer", component: input };
++    this.tui.requestRender();
++  }
++
++  private async submitSteer(message: string): Promise<void> {
++    let result: PaneSteerResult | undefined;
++    try {
++      result = await this.actions.steer(message);
++    } catch (err) {
++      this.actions.notify(`Failed to steer agent: ${err instanceof Error ? err.message : String(err)}`, "error");
++      return;
++    }
++    if (result === undefined) {
++      this.actions.notify("Agent is no longer available.", "warning");
++      return;
++    }
++    switch (result.kind) {
++      case "missing":
++        this.actions.notify("Agent is no longer available.", "warning");
++        return;
++      case "rejected":
++        this.actions.notify(`Agent is not running (status: ${result.status}). Cannot steer a non-running agent.`, "warning");
++        return;
++      case "buffered":
++      case "delivered":
++        this.actions.steered(message);
++        this.actions.notify(
++          result.kind === "buffered"
++            ? "Steering message queued; it will be delivered once the session initializes."
++            : "Steering message sent. The agent will process it after its current tool execution.",
++          "info",
++        );
++        return;
++    }
++  }
++
++  private openSearch(): void {
++    const input = new Input({ prompt: "/", placeholder: "search transcript" });
++    input.focused = true;
++    input.onEscape = () => {
++      this.input = undefined;
++      this.tui.requestRender();
++    };
++    input.onSubmit = (value) => {
++      this.input = undefined;
++      this.submitSearch(value.trim());
++      this.tui.requestRender();
++    };
++    this.input = { kind: "search", component: input };
++    this.tui.requestRender();
++  }
++
++  private submitSearch(query: string): void {
++    if (!query) {
++      this.searchQuery = undefined;
++      this.searchMatchRow = undefined;
++      this.statusNote = undefined;
++      return;
++    }
++    this.searchQuery = query;
++    const { maxScroll } = this.scrollBounds(this.inputWidth());
++    const fromRow = Math.min(this.scrollOffset, maxScroll);
++    const row = this.jumpToMatch(query, fromRow, 1);
++    if (row === undefined) {
++      this.searchMatchRow = undefined;
++      this.statusNote = `no match: ${query}`;
++    } else {
++      this.searchMatchRow = row;
++      this.statusNote = undefined;
++    }
++  }
++
++  private nextMatch(direction: 1 | -1): void {
++    if (!this.searchQuery) return;
++    const { maxScroll } = this.scrollBounds(this.inputWidth());
++    const top = Math.min(this.scrollOffset, maxScroll);
++    const fromRow = (this.searchMatchRow ?? top) + direction;
++    const row = this.jumpToMatch(this.searchQuery, fromRow, direction);
++    if (row === undefined) {
++      this.statusNote = `no match: ${this.searchQuery}`;
++      this.searchMatchRow = undefined;
++    } else {
++      this.searchMatchRow = row;
++      this.statusNote = undefined;
++    }
++  }
++
++  private jumpToMatch(query: string, fromRow: number, direction: 1 | -1): number | undefined {
++    const row = this.content.findRow(query, fromRow, direction, this.inputWidth());
++    if (row !== undefined) this.scrollTo(row, { follow: false });
++    return row;
++  }
++
+   /**
+-   * The key hints the footer rule carries on its right, naming the keys the
+-   * operator actually bound: the first key of each binding, and no segment
+-   * for a pair left wholly unbound.
++   * The left footer labels, most to least informative: position, lines, scroll
++   * percent, follow and tool state, search match, and the shortest readable
++   * subset for a narrow terminal.
+    */
+-  private footerHint(): string {
++  private footerLeft(totalLines: number, scrollPct: string): string[] {
++    const th = this.theme;
++    const position = `${this.index + 1}/${this.count}`;
++    const follow = `follow ${this.autoScroll ? "on" : "off"}`;
++    const tools = `tools ${this.content.toolsAreExpanded() ? "on" : "off"}`;
++    const search = this.searchQuery
++      ? this.searchMatchRow === undefined
++        ? `no match: ${this.searchQuery}`
++        : `/${this.searchQuery} @${this.searchMatchRow + 1}`
++      : this.statusNote;
++    const base = [`${totalLines} lines`, scrollPct];
++    const middle = [position, ...base, follow, tools];
++    const full = search ? [...middle, search] : middle;
++    const short = [position, ...base];
++    const minimal = [totalLines + " lines", scrollPct];
++    return [full, middle, short, minimal].map((parts) => th.fg("dim", parts.join(" · ")));
++  }
++
++  /** The right footer key hints, most to least complete for a narrow terminal. */
++  private footerRight(): string[] {
+     const page = this.keyPair("tui.altScreen.pageUp", "tui.altScreen.pageDown");
+     const ends = this.keyPair("tui.altScreen.top", "tui.altScreen.bottom");
+-    return ["↑↓ scroll", page, ends, "Esc close"].filter((segment) => segment !== "").join(" · ");
++    const withScroll = ["↑↓ scroll", page, ends].filter((part) => part !== "");
++    const full = [...withScroll, "/ search", "f follow", "t tools", "s stop", "i steer", "[ ] agent", "Esc close"];
++    const medium = [...withScroll, "/ search", "f follow", "t tools", "[ ] agent", "Esc close"];
++    const short = [...withScroll, "/ search", "[ ] agent", "Esc close"];
++    const minimal = ["↑↓ scroll", "Esc close"];
++    return [full, medium, short, minimal].map((parts) => this.theme.fg("dim", parts.join(" · ")));
+   }
+ 
+   /** `PageUp/PageDown` for a pair of bindings; the bound side alone when the other is unbound. */
+diff -ruN a/src/ui/transcript-content.ts b/src/ui/transcript-content.ts
+--- a/src/ui/transcript-content.ts	2026-11-20 09:19:36.396507239 +0530
++++ b/src/ui/transcript-content.ts	2026-12-22 14:32:52.284244744 +0530
+@@ -25,7 +25,7 @@
+ import type { AgentSessionEvent, SessionMessage } from "#src/types";
+ import { describeActivity } from "#src/ui/display";
+ import { GLYPHS } from "#src/ui/glyphs";
+-import type { TranscriptSource } from "#src/ui/session-navigation";
++import { findTextRow, type TranscriptSource } from "#src/ui/session-navigation";
+ 
+ // ─────────────────────────────────────────────────────────────────────────────
+ 
+@@ -69,6 +69,10 @@
+   private hasVisibleContent = false;
+   /** In-flight tool components by tool-call id, pairing a later result to its block. */
+   private readonly pendingTools = new Map<string, PendingTool>();
++  /** Every tool component mounted in settled history, for the pane's tool toggle. */
++  private readonly toolComponents: ToolComponent[] = [];
++  /** Whether tool results render expanded; `t` in the pane flips it. */
++  private toolsExpanded = true;
+   /** Width `blocks` and `settledRows` were rendered at. */
+   private settledWidth: number | undefined;
+   /** Concatenation of every block's rows, or undefined when the cache is cold. */
+@@ -103,6 +107,28 @@
+     return rows;
+   }
+ 
++  /** Whether settled tool results currently render expanded. */
++  toolsAreExpanded(): boolean {
++    return this.toolsExpanded;
++  }
++
++  /** Expand or collapse every settled tool result and drop the cached rows that held them. */
++  setToolsExpanded(expanded: boolean): void {
++    if (this.toolsExpanded === expanded) return;
++    this.toolsExpanded = expanded;
++    for (const entry of this.toolComponents) {
++      entry.component.setExpanded(expanded);
++      entry.block.rows = undefined;
++    }
++    this.settledRows = undefined;
++  }
++
++  /** The first row matching `query` from `fromRow` in `direction`, wrapping at the ends. */
++  findRow(query: string, fromRow: number, direction: 1 | -1, width: number): number | undefined {
++    if (width <= 0) return undefined;
++    return findTextRow([...this.settled(width), ...this.tail(width)], query, fromRow, direction);
++  }
++
+   /**
+    * Route one session event to the narrowest update it allows. A delta on the
+    * in-flight message touches only that component. A run or compaction boundary
+@@ -193,6 +219,7 @@
+     this.lastConsumed = undefined;
+     this.hasVisibleContent = false;
+     this.pendingTools.clear();
++    this.toolComponents.length = 0;
+     this.settledRows = undefined;
+     this.clearInFlight();
+   }
+@@ -260,9 +287,10 @@
+         this.options.tui,
+         this.options.cwd,
+       );
+-      tool.setExpanded(true);
++      tool.setExpanded(this.toolsExpanded);
+       block.container.addChild(tool);
+       this.pendingTools.set(content.id, { component: tool, block });
++      this.toolComponents.push({ component: tool, block });
+     }
+     this.hasVisibleContent = true;
+   }
+@@ -321,6 +349,12 @@
+   readonly component: ToolExecutionComponent;
+   readonly block: SettledBlock;
+ }
++
++/** A settled tool component, kept so `t` can expand or collapse it later. */
++interface ToolComponent {
++  readonly component: ToolExecutionComponent;
++  readonly block: SettledBlock;
++}
+ 
+ /** The assistant variant of a session message, as Pi's components consume it. */
+ type AssistantSessionMessage = Extract<SessionMessage, { role: "assistant" }>;
 diff -ruN a/test/background-resume.test.ts b/test/background-resume.test.ts
---- a/test/background-resume.test.ts
-+++ b/test/background-resume.test.ts
+--- a/test/background-resume.test.ts	2026-12-22 14:32:06.835567541 +0530
++++ b/test/background-resume.test.ts	2026-12-15 17:39:07.991228711 +0530
 @@ -0,0 +1,225 @@
 +// Tests for the Pi fork's pi-subagents patch. The bundle installs no vitest, so these run under Bun:
 +// cd packages/coding-agent/bundle/node_modules/@gotgenes/pi-subagents && bun test ./test
@@ -742,8 +1801,8 @@ diff -ruN a/test/background-resume.test.ts b/test/background-resume.test.ts
 +  });
 +});
 diff -ruN a/test/child-inline-extensions.test.ts b/test/child-inline-extensions.test.ts
---- a/test/child-inline-extensions.test.ts
-+++ b/test/child-inline-extensions.test.ts
+--- a/test/child-inline-extensions.test.ts	2026-12-22 14:32:06.835619072 +0530
++++ b/test/child-inline-extensions.test.ts	2026-12-15 17:39:07.991279019 +0530
 @@ -0,0 +1,84 @@
 +// Tests for the Pi fork's pi-subagents patch. The bundle installs no vitest, so these run under Bun:
 +// cd packages/coding-agent/bundle/node_modules/@gotgenes/pi-subagents && bun test ./test
@@ -830,8 +1889,8 @@ diff -ruN a/test/child-inline-extensions.test.ts b/test/child-inline-extensions.
 +  });
 +});
 diff -ruN a/test/main-session-tools.test.ts b/test/main-session-tools.test.ts
---- a/test/main-session-tools.test.ts
-+++ b/test/main-session-tools.test.ts
+--- a/test/main-session-tools.test.ts	2026-12-22 14:32:06.835644536 +0530
++++ b/test/main-session-tools.test.ts	2026-12-15 17:39:07.991328983 +0530
 @@ -0,0 +1,209 @@
 +// Tests for the Pi fork's pi-subagents patch. The bundle installs no vitest, so these run under Bun:
 +// cd packages/coding-agent/bundle/node_modules/@gotgenes/pi-subagents && bun test ./test
@@ -1043,8 +2102,8 @@ diff -ruN a/test/main-session-tools.test.ts b/test/main-session-tools.test.ts
 +  });
 +});
 diff -ruN a/test/model-tag.test.ts b/test/model-tag.test.ts
---- a/test/model-tag.test.ts
-+++ b/test/model-tag.test.ts
+--- a/test/model-tag.test.ts	2026-12-22 14:32:06.835688735 +0530
++++ b/test/model-tag.test.ts	2026-12-15 17:39:07.991414159 +0530
 @@ -0,0 +1,59 @@
 +// Tests for the Pi fork's pi-subagents patch: the agents widget tags each agent with its
 +// model as provider/id, even when the model carries a catalog display name.
@@ -1105,9 +2164,280 @@ diff -ruN a/test/model-tag.test.ts b/test/model-tag.test.ts
 +    expect(header).not.toContain("[");
 +  });
 +});
+diff -ruN a/test/session-navigator-keys.test.ts b/test/session-navigator-keys.test.ts
+--- a/test/session-navigator-keys.test.ts	1970-01-01 05:30:00.000000000 +0530
++++ b/test/session-navigator-keys.test.ts	2026-12-22 14:40:56.681484033 +0530
+@@ -0,0 +1,267 @@
++// Tests for the subagent session navigator shortcuts: numbered rows ordered
++// active-first, query resolution, cycling, last-viewed lookup, and row search.
++// Run: cd packages/coding-agent/bundle/node_modules/@gotgenes/pi-subagents && bun test ./test
++
++import { describe, expect, it } from "bun:test";
++import type { AgentConfigLookup } from "#src/config/agent-types";
++import type { SubagentStatus } from "#src/lifecycle/subagent-state";
++import type { TUI } from "@earendil-works/pi-tui";
++import type { NavigableSubagent, TranscriptSource } from "#src/ui/session-navigation";
++import {
++  type PaneActions,
++  type PaneKeys,
++  TranscriptPane,
++  type TranscriptTheme,
++  type ViewerOutcome,
++} from "#src/ui/session-navigator";
++import {
++  findLastViewedEntry,
++  findTextRow,
++  listNavigableAgents,
++  navigationEntryByNumber,
++  plainRow,
++  resolveNavigationQuery,
++  stepNavigation,
++} from "#src/ui/session-navigation";
++
++function agent(id: string, status: SubagentStatus, overrides: Partial<NavigableSubagent> = {}): NavigableSubagent {
++  return {
++    id,
++    type: "general-purpose",
++    description: `task ${id}`,
++    status,
++    startedAt: 1,
++    completedAt: status === "running" || status === "queued" ? undefined : 2,
++    stoppedWhileQueued: false,
++    toolUses: 0,
++    activeTools: new Map(),
++    responseText: "",
++    agentMessages: [],
++    outputFile: `/sessions/${id}.jsonl`,
++    model: undefined,
++    thinkingLevel: undefined,
++    isSessionReady: () => true,
++    subscribeToUpdates: () => undefined,
++    getToolDefinition: () => undefined,
++    ...overrides,
++  };
++}
++
++const registry: AgentConfigLookup = {
++  getToolNamesForType: () => [],
++  resolveAgentConfig: (name) => ({ name, description: name, promptMode: "replace", systemPrompt: "", toolNames: [] }),
++};
++
++const PERSISTED_OLD = [
++  {
++    id: "old",
++    type: "general-purpose",
++    description: "persisted task",
++    status: "completed" as const,
++    startedAt: 1,
++    completedAt: 4,
++    stoppedWhileQueued: false,
++    toolUses: 0,
++    outputFile: "/sessions/old.jsonl",
++  },
++];
++
++const entriesFor = (agents: readonly NavigableSubagent[], persisted = PERSISTED_OLD) =>
++  listNavigableAgents(agents, registry, persisted);
++
++describe("subagent session numbering", () => {
++  it("puts running, then queued, then finished live agents, then snapshots", () => {
++    const entries = entriesFor([
++      agent("done", "completed"),
++      agent("queued", "queued", { isSessionReady: () => false, outputFile: undefined }),
++      agent("running", "running"),
++      agent("released", "completed", { isSessionReady: () => false }),
++    ]);
++    expect(entries.map((entry) => entry.id)).toEqual(["running", "queued", "done", "released", "old"]);
++  });
++
++  it("maps one-based numbers onto the ordered rows", () => {
++    const entries = entriesFor([agent("a", "completed"), agent("b", "completed")]);
++    expect(navigationEntryByNumber(entries, 1)?.id).toBe("a");
++    expect(navigationEntryByNumber(entries, 2)?.id).toBe("b");
++    expect(navigationEntryByNumber(entries, 0)).toBeUndefined();
++    expect(navigationEntryByNumber(entries, 99)).toBeUndefined();
++  });
++});
++
++describe("subagent session query resolution", () => {
++  const entries = entriesFor([
++    agent("abc123", "completed", { description: "review auth flow" }),
++    agent("abc456", "completed", { description: "fix login bug" }),
++  ]);
++
++  it("resolves a number, exact id, unique prefix, and description fragment", () => {
++    expect(resolveNavigationQuery(entries, "1")).toEqual({ entry: entries[0] });
++    expect(resolveNavigationQuery(entries, "abc456")).toEqual({ entry: entries[1] });
++    expect(resolveNavigationQuery(entries, "ABC")).toEqual({
++      error: 'Multiple subagents match "ABC". Use a number or /subagents:sessions to pick.',
++    });
++    expect(resolveNavigationQuery(entries, "auth")).toEqual({ entry: entries[0] });
++    expect(resolveNavigationQuery(entries, "fix login")).toEqual({ entry: entries[1] });
++  });
++
++  it("reports missing and ambiguous targets", () => {
++    expect(resolveNavigationQuery(entries, "9")).toEqual({ error: "No subagent #9 (3 sessions)." });
++    expect(resolveNavigationQuery(entries, "zzz")).toEqual({ error: 'No subagent matches "zzz".' });
++  });
++});
++
++describe("subagent session cycling", () => {
++  const entries = entriesFor([agent("a", "completed"), agent("b", "completed"), agent("c", "completed")], []);
++
++  it("cycles forward and backward with wrap-around", () => {
++    expect(stepNavigation(entries, "c", 1)?.id).toBe("a");
++    expect(stepNavigation(entries, "a", -1)?.id).toBe("c");
++    expect(stepNavigation(entries, "a", 1)?.id).toBe("b");
++  });
++
++  it("enters from the matching end when the current id is gone", () => {
++    expect(stepNavigation(entries, "gone", 1)?.id).toBe("a");
++    expect(stepNavigation(entries, "gone", -1)?.id).toBe("c");
++    expect(stepNavigation([], "a", 1)).toBeUndefined();
++  });
++});
++
++describe("last viewed subagent", () => {
++  it("matches by id first and transcript path second", () => {
++    const live = entriesFor([agent("a", "completed"), agent("b", "completed")]);
++    expect(findLastViewedEntry(live, { id: "b" })?.id).toBe("b");
++    expect(findLastViewedEntry(live, { id: "released", outputFile: "/sessions/b.jsonl" })?.id).toBe("b");
++    expect(findLastViewedEntry(live, { id: "gone", outputFile: "/sessions/nope.jsonl" })).toBeUndefined();
++  });
++});
++
++describe("transcript row search", () => {
++  const rows = [
++    "\u001b[2mhello world\u001b[0m",
++    "nothing here",
++    "Hello again",
++    "\u001b]8;;https://example.com\u001b\\\u001b[34m\u001b[4mdocs\u001b[0m\u001b]8;;\u001b\\",
++  ];
++
++  it("strips terminal styling and hyperlink targets before matching", () => {
++    expect(plainRow(rows[0])).toBe("hello world");
++    expect(plainRow(rows[3])).toBe("docs");
++    expect(findTextRow(rows, "example", 0, 1)).toBeUndefined();
++    expect(findTextRow(rows, "docs", 0, 1)).toBe(3);
++  });
++
++  it("finds matches case-insensitively and wraps in either direction", () => {
++    expect(findTextRow(rows, "world", 0, 1)).toBe(0);
++    expect(findTextRow(rows, "world", 1, 1)).toBe(0);
++    expect(findTextRow(rows, "again", 0, 1)).toBe(2);
++    expect(findTextRow(rows, "again", 0, -1)).toBe(2);
++    expect(findTextRow(rows, "hello", 2, 1)).toBe(2);
++    expect(findTextRow(rows, "hello", 1, -1)).toBe(0);
++  });
++
++  it("returns undefined for empty queries, missing text, and empty rows", () => {
++    expect(findTextRow(rows, "", 0, 1)).toBeUndefined();
++    expect(findTextRow(rows, "missing", 0, 1)).toBeUndefined();
++    expect(findTextRow([], "hello", 0, 1)).toBeUndefined();
++  });
++});
++
++
++describe("transcript pane keys", () => {
++  const theme = {
++    fg: (_color: string, text: string) => text,
++    bold: (text: string) => text,
++    getThinkingBorderColor: () => (text: string) => text,
++  } as unknown as TranscriptTheme;
++  const keys: PaneKeys = { matches: () => false, getKeys: () => [] };
++  const tui = {
++    terminal: { columns: 80, rows: 40 },
++    requestRender: () => undefined,
++  } as unknown as TUI;
++  const source: TranscriptSource = {
++    getMessages: () => [],
++    subscribe: () => undefined,
++    streaming: () => undefined,
++    getToolDefinition: () => undefined,
++    sessionModel: () => ({ model: undefined, thinkingLevel: undefined }),
++  };
++  const markdownTheme = {} as never;
++
++  function mount(actions: Partial<PaneActions> = {}) {
++    const notes: string[] = [];
++    const outcomes: ViewerOutcome[] = [];
++    const fullActions: PaneActions = {
++      live: true,
++      notify: (message) => notes.push(message),
++      stop: () => true,
++      steer: () => Promise.resolve({ kind: "missing" }),
++      steered: () => undefined,
++      ...actions,
++    };
++    const pane = new TranscriptPane({
++      tui,
++      theme,
++      keys,
++      source,
++      heading: { name: "general-purpose", modeLabel: undefined, description: "task" },
++      index: 0,
++      count: 2,
++      actions: fullActions,
++      done: (outcome) => outcomes.push(outcome),
++      cwd: "/work",
++      markdownTheme,
++    });
++    return { pane, notes, outcomes };
++  }
++
++  it("cycles to the next and previous transcript and closes on q", () => {
++    const next = mount();
++    next.pane.handleInput("]");
++    expect(next.outcomes).toEqual([{ kind: "next" }]);
++
++    const previous = mount();
++    previous.pane.handleInput("[");
++    expect(previous.outcomes).toEqual([{ kind: "previous" }]);
++
++    const closed = mount();
++    closed.pane.handleInput("q");
++    expect(closed.outcomes).toEqual([{ kind: "close" }]);
++  });
++
++  it("stops a live agent and refuses to stop a snapshot", () => {
++    let stopped = 0;
++    const live = mount({
++      stop: () => {
++        stopped++;
++        return true;
++      },
++    });
++    live.pane.handleInput("s");
++    expect(stopped).toBe(1);
++    expect(live.notes).toEqual(["Stopped agent."]);
++
++    let snapshotStopped = 0;
++    const snapshot = mount({
++      live: false,
++      stop: () => {
++        snapshotStopped++;
++        return true;
++      },
++    });
++    snapshot.pane.handleInput("s");
++    expect(snapshotStopped).toBe(0);
++    expect(snapshot.notes).toEqual(["This transcript is a released snapshot; it cannot be stopped."]);
++  });
++
++  it("toggles follow and tool expansion in the footer", () => {
++    const { pane } = mount();
++    pane.render(80);
++    expect(pane.render(80).join("\n")).toContain("follow on");
++    pane.handleInput("f");
++    expect(pane.render(80).join("\n")).toContain("follow off");
++    expect(pane.render(80).join("\n")).toContain("tools on");
++    pane.handleInput("t");
++    expect(pane.render(80).join("\n")).toContain("tools off");
++  });
++});
 diff -ruN a/test/thinking-default.test.ts b/test/thinking-default.test.ts
---- a/test/thinking-default.test.ts
-+++ b/test/thinking-default.test.ts
+--- a/test/thinking-default.test.ts	2026-12-22 14:32:06.835709031 +0530
++++ b/test/thinking-default.test.ts	2026-12-15 17:39:07.991459387 +0530
 @@ -0,0 +1,81 @@
 +// Tests for the Pi fork's pi-subagents patch: a child with no thinking level from its caller or its
 +// agent file starts at the level its parent ran at when it was spawned.
