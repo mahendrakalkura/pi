@@ -1593,6 +1593,7 @@ export class SessionManager {
 			parentSession: options?.parentSession,
 		};
 		this._closeAppendFile();
+		this.loadWarning = undefined;
 		this.fileEntries = [header];
 		this.leafPath = undefined;
 		this.projection = undefined;
@@ -2384,6 +2385,8 @@ export class SessionManager {
 			pathParentId = entry.id;
 		}
 
+		// The branch is written with the repaired links, so the warning about the file it came from no longer applies.
+		this.loadWarning = undefined;
 		const newSessionId = createSessionId();
 		const timestamp = new Date().toISOString();
 		const fileTimestamp = timestamp.replace(/[:.]/g, "-");

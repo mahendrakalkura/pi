@@ -88,6 +88,35 @@ describe("SessionManager with damaged lines", () => {
 		expect(SessionManager.open(file, dir).getBranch().at(-1)?.id).toBe(next);
 	});
 
+	// review-round5 R7: the warning about the damaged file stayed after the manager moved to a new session or a branch.
+	it("drops the warning on a new session", () => {
+		const { file } = writeSession();
+		rewrite(file, (content) => {
+			content[4] = content[4].slice(0, 30);
+		});
+		const session = SessionManager.open(file, dir);
+		expect(session.getLoadWarning()).toContain("has damaged lines");
+
+		session.newSession();
+
+		expect(session.getLoadWarning()).toBeUndefined();
+	});
+
+	it("drops the warning on a branched session", () => {
+		const { file, ids } = writeSession();
+		rewrite(file, (content) => {
+			content[4] = content[4].slice(0, 30);
+		});
+		const session = SessionManager.open(file, dir);
+		expect(session.getLoadWarning()).toContain("has damaged lines");
+
+		const branched = session.createBranchedSession(ids.at(-1)!);
+
+		expect(branched).not.toBe(file);
+		expect(session.getLoadWarning()).toBeUndefined();
+		expect(SessionManager.open(branched!, dir).getLoadWarning()).toBeUndefined();
+	});
+
 	it("leaves a clean file as it is", () => {
 		const { file, ids } = writeSession();
 		const written = lines(file).map((line) => JSON.parse(line));

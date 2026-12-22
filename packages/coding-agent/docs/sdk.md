@@ -51,7 +51,7 @@ const { session } = await createAgentSession({
 
 See the checked [sessions example](../examples/sdk/11-sessions.ts) for creating, opening, continuing, listing, and forking sessions. [Session File Format](session-format.md) defines the persisted JSONL contract, and [Message Types](message-types.md) defines transcript values. For exact methods and signatures, use the exported TypeScript declarations or [`session-manager.ts`](../src/core/session-manager.ts).
 
-`SessionManager.open()` reads a session file with damaged lines by skipping them and relinking each entry whose parent was lost, in memory only. `sessionManager.getLoadWarning()` then returns a warning that names the file, and `undefined` after a clean open. `AgentSessionRuntime` adds the warning to its diagnostics. A host that calls `createAgentSession()` without a runtime reads `getLoadWarning()` itself to report it.
+`SessionManager.open()` reads a session file with damaged lines by skipping them and relinking each entry whose parent was lost, in memory only. `sessionManager.getLoadWarning()` then returns a warning that names the file, and `undefined` after a clean open, `newSession()`, or `createBranchedSession()`. `AgentSessionRuntime` adds the warning to its diagnostics. A host that calls `createAgentSession()` without a runtime reads `getLoadWarning()` itself to report it.
 
 `cwd` selects the workspace used for project resource discovery, context files, session grouping, and built-in tool paths. Pass it explicitly when the target differs from `process.cwd()`.
 
