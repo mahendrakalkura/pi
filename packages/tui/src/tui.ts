@@ -890,7 +890,10 @@ export class Container implements Component {
 
 	/** A child reported a change (reportRenderChange()). */
 	[CHILD_CHANGED](child: Component): void {
-		if (this.childLines !== undefined && !this.renderAllChildren) {
+		// (A report made during the first render, when no child is listed yet, is for the next render: it renders every
+		// child again.)
+		if (this.childLines === undefined) this.renderAllChildren = true;
+		else if (!this.renderAllChildren) {
 			const changed = this.changedChildren;
 			if (changed[changed.length - 1] !== child) {
 				if (changed.length < LISTED_CHANGES) changed.push(child);

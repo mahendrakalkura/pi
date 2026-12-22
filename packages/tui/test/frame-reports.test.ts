@@ -356,6 +356,16 @@ describe("frames from reported changes", () => {
 		assert.deepStrictEqual([first.renders, second.renders, third.renders], [2, 2, 3]);
 	});
 
+	it("takes a change reported during a container's first render", () => {
+		// Markdown that renders to nothing reports that from inside its first render, which returned a blank line.
+		const container = new Container();
+		container.addChild(new Markdown("<!-- only a comment -->", 0, 0, defaultMarkdownTheme));
+		container.addChild(new Text("x", 0, 0));
+		container.render(10);
+		assert.deepStrictEqual(container.render(10), ["x".padEnd(10)]);
+		assert.deepStrictEqual(container.render(10), ["x".padEnd(10)]);
+	});
+
 	it("renders a repeated child again at every place it is at", () => {
 		// One Text and one Spacer at several places, in a plain container and in one nested in another.
 		const makeTree = (nested: boolean) => {
