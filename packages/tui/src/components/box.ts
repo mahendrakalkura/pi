@@ -26,6 +26,7 @@ export class Box implements Component {
 	// Cache for rendered output
 	private cache?: RenderCache;
 	private childLines?: ChildLines;
+	private readonly emptyLines: string[] = [];
 
 	constructor(paddingX = 0, paddingY = 1, bgFn?: (text: string) => string) {
 		this.paddingX = paddingX;
@@ -61,6 +62,7 @@ export class Box implements Component {
 	}
 
 	setPaddingX(paddingX: number): void {
+		if (this.paddingX === paddingX) return;
 		this.paddingX = paddingX;
 		this.invalidateCache();
 	}
@@ -92,7 +94,7 @@ export class Box implements Component {
 
 	render(width: number): readonly string[] {
 		if (this.children.length === 0) {
-			return [];
+			return this.emptyLines;
 		}
 
 		const contentWidth = Math.max(1, width - this.paddingX * 2);
@@ -103,33 +105,47 @@ export class Box implements Component {
 		const childLines = this.childLines.joinLines();
 
 		if (childLines.length === 0) {
-			return [];
+			return this.emptyLines;
 		}
 
 		// Calling bgFn here to detect a theme change cost a string per box per frame, which added up over the tool rows of
 		// a long transcript; theme changes invalidate() instead.
-		const cache = this.cache;
-		if (cache?.childLines === childLines && cache.width === width) {
+		// What was painted at this width: still good for the child lines that are the same.
+		const cache = this.cache?.width === width ? this.cache : undefined;
+		if (cache?.childLines === childLines) {
 			return cache.lines;
 		}
 
 		// Apply background and padding
 		const leftPad = " ".repeat(this.paddingX);
 		const result: string[] = [];
+		let reused = cache !== undefined && cache.childLines.length === childLines.length;
 
 		// Top padding
 		for (let i = 0; i < this.paddingY; i++) {
-			result.push(this.applyBg("", width));
+			result.push(cache ? cache.lines[i]! : this.applyBg("", width));
 		}
 
 		// Content
-		for (const line of childLines) {
-			result.push(this.applyBg(leftPad + line, width));
+		for (let i = 0; i < childLines.length; i++) {
+			const line = childLines[i]!;
+			if (cache !== undefined && i < cache.childLines.length && cache.childLines[i] === line) {
+				result.push(cache.lines[this.paddingY + i]!);
+			} else {
+				reused = false;
+				result.push(this.applyBg(leftPad + line, width));
+			}
 		}
 
 		// Bottom padding
 		for (let i = 0; i < this.paddingY; i++) {
-			result.push(this.applyBg("", width));
+			result.push(cache ? cache.lines[cache.lines.length - this.paddingY + i]! : this.applyBg("", width));
+		}
+
+		// Every line is what it was: keep the array, so the parent sees this box unchanged.
+		if (reused) {
+			cache!.childLines = childLines;
+			return cache!.lines;
 		}
 
 		// Update cache
