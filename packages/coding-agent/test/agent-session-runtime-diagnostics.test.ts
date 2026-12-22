@@ -1,8 +1,9 @@
-import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { registerFauxProvider } from "@earendil-works/pi-ai/compat";
-import { afterEach, describe, expect, it } from "vitest";
+import { Container } from "@earendil-works/pi-tui";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
 	type AgentSessionRuntimeDiagnostic,
 	type CreateAgentSessionRuntimeFactory,
@@ -13,18 +14,27 @@ import {
 import { AuthStorage } from "../src/core/auth-storage.ts";
 import { ModelRuntime } from "../src/core/model-runtime.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
+import { InteractiveMode } from "../src/modes/interactive/interactive-mode.ts";
+import { initTheme } from "../src/modes/interactive/theme/theme.ts";
+import { assistantMsg, userMsg } from "./utilities.ts";
 
 describe("AgentSessionRuntime.takeUnreportedDiagnostics", () => {
 	const cleanups: Array<() => Promise<void> | void> = [];
 
+	beforeAll(() => initTheme("dark"));
+
 	afterEach(async () => {
+		vi.restoreAllMocks();
 		while (cleanups.length > 0) {
 			await cleanups.pop()?.();
 		}
 	});
 
 	/** A runtime whose factory returns whatever `nextDiagnostics` holds when it runs. */
-	async function createRuntimeForTest(nextDiagnostics: { current: AgentSessionRuntimeDiagnostic[] }) {
+	async function createRuntimeForTest(
+		nextDiagnostics: { current: AgentSessionRuntimeDiagnostic[] },
+		openSession: (tempDir: string) => SessionManager = (tempDir) => SessionManager.inMemory(tempDir),
+	) {
 		const tempDir = join(tmpdir(), `pi-runtime-diagnostics-${Date.now()}-${Math.random().toString(36).slice(2)}`);
 		mkdirSync(tempDir, { recursive: true });
 		const faux = registerFauxProvider({ models: [{ id: "faux-1", reasoning: false }] });
@@ -57,7 +67,7 @@ describe("AgentSessionRuntime.takeUnreportedDiagnostics", () => {
 		const runtime = await createAgentSessionRuntime(createRuntime, {
 			cwd: tempDir,
 			agentDir: tempDir,
-			sessionManager: SessionManager.inMemory(tempDir),
+			sessionManager: openSession(tempDir),
 		});
 		cleanups.push(async () => {
 			await runtime.dispose();
@@ -102,5 +112,74 @@ describe("AgentSessionRuntime.takeUnreportedDiagnostics", () => {
 
 		await runtime.reload();
 		expect(runtime.takeUnreportedDiagnostics()).toEqual([]);
+	});
+
+	/** A session file in `dir` whose fourth line a partial write cut short. */
+	function writeDamagedSession(dir: string): string {
+		const session = SessionManager.create(dir, dir);
+		session.appendMessage(userMsg("original prompt"));
+		for (let i = 0; i < 2; i++) {
+			session.appendMessage(assistantMsg(`answer ${i}`));
+			session.appendMessage(userMsg(`question ${i}`));
+		}
+		const file = session.getSessionFile()!;
+		const lines = readFileSync(file, "utf8").trimEnd().split("\n");
+		lines[3] = lines[3].slice(0, 30);
+		writeFileSync(file, `${lines.join("\n")}\n`);
+		return file;
+	}
+
+	const damagedWarning = (file: string): AgentSessionRuntimeDiagnostic => ({
+		type: "warning",
+		message: `Session file ${file} has damaged lines; relinked 1 entry whose parent was lost.`,
+	});
+
+	// review-fixports F5: SessionManager printed this warning with console.warn, which wrote over the interactive TUI
+	// on /resume and /fork. It is a runtime diagnostic now, which print, JSON and RPC mode write to stderr.
+	it("reports damaged lines of the startup session file as a diagnostic", async () => {
+		const warn = vi.spyOn(console, "warn");
+		let file = "";
+		const { runtime } = await createRuntimeForTest({ current: [] }, (tempDir) => {
+			file = writeDamagedSession(tempDir);
+			return SessionManager.open(file, tempDir);
+		});
+
+		expect(runtime.takeUnreportedDiagnostics()).toEqual([damagedWarning(file)]);
+		expect(warn).not.toHaveBeenCalled();
+	});
+
+	it("shows damaged lines of a resumed session file in the interactive transcript, not on the console", async () => {
+		const { runtime, tempDir } = await createRuntimeForTest({ current: [] });
+		expect(runtime.takeUnreportedDiagnostics()).toEqual([]);
+		const file = writeDamagedSession(tempDir);
+		// The host InteractiveMode sets: it shows the diagnostics of the new runtime after a replacement.
+		const prototype = InteractiveMode.prototype as unknown as {
+			showError(message: string): void;
+			showRuntimeDiagnostics(diagnostics: readonly AgentSessionRuntimeDiagnostic[]): void;
+			showStatus(message: string): void;
+			showWarning(message: string): void;
+		};
+		const chatContainer = new Container();
+		const host = {
+			chatContainer,
+			outputPad: 1,
+			ui: { requestRender: vi.fn() },
+			showError: vi.fn(),
+			showStatus: vi.fn(),
+			showWarning: prototype.showWarning,
+		};
+		runtime.setRebindSession(async () => {
+			prototype.showRuntimeDiagnostics.call(host, runtime.takeUnreportedDiagnostics());
+		});
+		const warn = vi.spyOn(console, "warn");
+		const error = vi.spyOn(console, "error");
+
+		await runtime.switchSession(file);
+
+		const transcript = chatContainer.children.flatMap((child) => child.render(400)).join("\n");
+		expect(transcript).toContain(`Warning: ${damagedWarning(file).message}`);
+		expect(host.showError).not.toHaveBeenCalled();
+		expect(warn).not.toHaveBeenCalled();
+		expect(error).not.toHaveBeenCalled();
 	});
 });

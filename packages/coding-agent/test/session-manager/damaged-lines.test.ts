@@ -52,7 +52,7 @@ describe("SessionManager with damaged lines", () => {
 		const damaged = rewrite(file, (content) => {
 			content[4] = content[4].slice(0, 30);
 		});
-		const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+		const warn = vi.spyOn(console, "warn");
 
 		const session = SessionManager.open(file, dir);
 
@@ -60,8 +60,10 @@ describe("SessionManager with damaged lines", () => {
 		expect(session.getBranch().map((entry) => entry.id)).toEqual(kept);
 		expect(session.getEntry(ids[4])?.parentId).toBe(ids[2]);
 		expect(session.buildSessionContext().messages[0]).toMatchObject({ role: "user", content: "original prompt" });
-		expect(warn).toHaveBeenCalledTimes(1);
-		expect(warn.mock.calls[0][0]).toContain("relinked 1 entry");
+		// review-fixports F5: printed with console.warn, it wrote over the interactive TUI on /resume and /fork.
+		// AgentSessionRuntime reports it as a diagnostic instead.
+		expect(warn).not.toHaveBeenCalled();
+		expect(session.getLoadWarning()).toContain("has damaged lines; relinked 1 entry");
 		// The repair is in memory only.
 		expect(readFileSync(file, "utf8")).toBe(damaged);
 	});
@@ -97,6 +99,7 @@ describe("SessionManager with damaged lines", () => {
 		expect(session.getBranch().map((entry) => entry.id)).toEqual(ids);
 		expect(session.getEntry(ids[0])?.parentId).toBeNull();
 		expect(warn).not.toHaveBeenCalled();
+		expect(session.getLoadWarning()).toBeUndefined();
 	});
 
 	it("keeps forks on their own parents", () => {

@@ -1502,6 +1502,8 @@ export class SessionManager {
 	private projectionRevision = 0;
 	/** The session file, kept open between appends that come in quick succession. Not used on Windows. */
 	private appendFile: SessionAppendFile | undefined;
+	/** Why the session file last opened was not read as written: damaged lines whose entries were relinked. */
+	private loadWarning: string | undefined;
 
 	/**
 	 * @param customSessionDir Custom session directory, or undefined for the cwd's default directory.
@@ -1541,6 +1543,7 @@ export class SessionManager {
 
 	private _setSessionFile(sessionFile: string, preloadedFileEntries?: FileEntry[]): void {
 		this._closeAppendFile();
+		this.loadWarning = undefined;
 		this.sessionFile = resolvePath(sessionFile);
 		if (existsSync(this.sessionFile)) {
 			const entries = preloadedFileEntries ?? loadEntriesFromFile(this.sessionFile);
@@ -1563,9 +1566,9 @@ export class SessionManager {
 			const relinked = this._loadEntries(entries) ? relinkOrphanedEntries(this.fileEntries, this.byId) : 0;
 			if (relinked > 0) {
 				// (Changed in place: the index holds the same entries, and nothing was derived from the links yet.)
-				console.warn(
-					`Warning: session file ${this.sessionFile} has damaged lines; relinked ${relinked} ${relinked === 1 ? "entry" : "entries"} whose parent was lost.`,
-				);
+				// Not printed here: the interactive TUI draws on the terminal. AgentSessionRuntime reports it as a
+				// diagnostic, which each mode shows its own way.
+				this.loadWarning = `Session file ${this.sessionFile} has damaged lines; relinked ${relinked} ${relinked === 1 ? "entry" : "entries"} whose parent was lost.`;
 			}
 			this.flushed = true;
 		} else {
@@ -1698,6 +1701,11 @@ export class SessionManager {
 
 	getSessionFile(): string | undefined {
 		return this.sessionFile;
+	}
+
+	/** A warning about the session file last opened, such as damaged lines that were relinked, or undefined. */
+	getLoadWarning(): string | undefined {
+		return this.loadWarning;
 	}
 
 	/**

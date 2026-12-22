@@ -215,7 +215,7 @@ export class AgentSessionRuntime {
 		const previousModelRuntime = this._services.modelRuntime;
 		this._session = result.session;
 		this._services = result.services;
-		this._diagnostics = result.diagnostics;
+		this._diagnostics = withSessionFileDiagnostics(result);
 		this._modelFallbackMessage = result.modelFallbackMessage;
 		// A factory may give every session the same model runtime; only a replaced one is retired.
 		if (result.services.modelRuntime !== previousModelRuntime) {
@@ -496,9 +496,19 @@ export async function createAgentSessionRuntime(
 		result.session,
 		result.services,
 		createRuntime,
-		result.diagnostics,
+		withSessionFileDiagnostics(result),
 		result.modelFallbackMessage,
 	);
+}
+
+/**
+ * The runtime's diagnostics with a warning about its session file, such as damaged lines that were relinked. The
+ * session manager does not print it, because the interactive TUI draws on the terminal; as a diagnostic, each mode
+ * reports it at startup and after a session replacement its own way.
+ */
+function withSessionFileDiagnostics(result: CreateAgentSessionRuntimeResult): AgentSessionRuntimeDiagnostic[] {
+	const warning = result.session.sessionManager.getLoadWarning();
+	return warning ? [...result.diagnostics, { type: "warning", message: warning }] : result.diagnostics;
 }
 
 export {
