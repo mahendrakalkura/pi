@@ -17,7 +17,7 @@ import { createAgentSession } from "../src/core/sdk.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 import { FileSettingsStorage, SettingsManager } from "../src/core/settings-manager.ts";
 import { createModelRegistry, getModelRuntime } from "./model-runtime-test-utils.ts";
-import { createHarness, type Harness } from "./suite/harness.ts";
+import { createHarness, getAssistantTexts, type Harness } from "./suite/harness.ts";
 
 const tempDirs: string[] = [];
 const harnesses: Harness[] = [];
@@ -261,6 +261,61 @@ describe("abort while a prompt is still being checked", () => {
 		expect(harness.eventsOfType("agent_start")).toEqual([]);
 		expect(dispositions).toEqual(["handled"]);
 		expect(harness.session.isStreaming).toBe(false);
+	});
+
+	// review-fixports F4: Esc on run A while prompt B waited on an extension's input handler dropped B, because every
+	// abort during B's checks cancelled B. An abort made while a run is active is meant for that run.
+	it("keeps a prompt whose checks outlast an abort aimed at the run in progress", async () => {
+		let inputStarted: () => void = () => {};
+		const inputStartedPromise = new Promise<void>((resolve) => {
+			inputStarted = resolve;
+		});
+		let releaseInput: () => void = () => {};
+		const inputReleased = new Promise<void>((resolve) => {
+			releaseInput = resolve;
+		});
+		const harness = await createHarness({
+			extensionFactories: [
+				(pi) => {
+					pi.on("input", async (event) => {
+						if (event.text === "prompt B") {
+							inputStarted();
+							await inputReleased;
+						}
+						return { action: "continue" };
+					});
+				},
+			],
+		});
+		harnesses.push(harness);
+		harness.setResponses([
+			async (_context, options) => {
+				await new Promise<void>((resolve) => {
+					if (options?.signal?.aborted) resolve();
+					options?.signal?.addEventListener("abort", () => resolve(), { once: true });
+				});
+				return fauxAssistantMessage("run A");
+			},
+			fauxAssistantMessage("answer B"),
+		]);
+		const dispositions: string[] = [];
+
+		const runA = harness.session.prompt("prompt A");
+		await vi.waitFor(() => expect(harness.faux.state.callCount).toBe(1));
+		const promptB = harness.session.prompt("prompt B", {
+			streamingBehavior: "followUp",
+			preflightResult: (disposition) => dispositions.push(disposition),
+		});
+		await inputStartedPromise;
+		await harness.session.abort();
+		expect(harness.session.isStreaming).toBe(false);
+		releaseInput();
+		await promptB;
+		await runA;
+
+		expect(dispositions).toEqual(["started"]);
+		expect(harness.faux.state.callCount).toBe(2);
+		expect(getAssistantTexts(harness).at(-1)).toBe("answer B");
 	});
 
 	it("still runs a prompt sent after the abort", async () => {

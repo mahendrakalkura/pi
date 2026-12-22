@@ -471,7 +471,10 @@ export class AgentSession {
 	private _eventListeners: AgentSessionEventListener[] = [];
 	private _isAgentRunActive = false;
 	private _promptPreflightCount = 0;
-	/** Calls of abort(), so a prompt can tell that an abort came while it was checked. */
+	/**
+	 * Calls of abort() made while no agent run was active, so a prompt can tell that an abort meant for it came while it
+	 * was checked. An abort made during a run is meant for that run and does not cancel a prompt in its checks.
+	 */
 	private _abortCount = 0;
 	private _agentRunAbortRequested = false;
 	private _idleWaitPromise: Promise<void> | undefined;
@@ -2491,8 +2494,8 @@ export class AgentSession {
 		} finally {
 			this._promptPreflightCount--;
 		}
-		// An abort while the prompt was checked (input handlers, credential check) found no run to abort: it cancels
-		// the prompt (RPC abort, the interactive Esc).
+		// An abort made while no run was active and the prompt was checked (input handlers, credential check) found no
+		// run to abort, so it cancels the prompt (RPC abort, the interactive Esc). An abort of a run in progress does not.
 		if (this._abortCount !== abortsBefore) {
 			preflightResult?.("handled");
 			return;
@@ -2936,9 +2939,10 @@ export class AgentSession {
 	 * Abort current operation and wait for agent to become idle.
 	 */
 	async abort(): Promise<void> {
-		this._abortCount++;
 		if (this._isAgentRunActive) {
 			this._agentRunAbortRequested = true;
+		} else {
+			this._abortCount++;
 		}
 		this.abortRetry();
 		this.abortCompaction();
