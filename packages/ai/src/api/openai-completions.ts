@@ -1428,11 +1428,6 @@ export function convertMessages(
 	return params;
 }
 
-/**
- * The reasoning replay data of one assistant message: the first `reasoning_details` (or, for older sessions, the
- * encrypted details on its tool calls), else the latest Copilot `reasoning_opaque`, else the reasoning field of
- * the first thinking block with text.
- */
 const BASE64_SIGNATURE = /^[A-Za-z0-9+/_-]+={0,2}$/;
 
 /**
@@ -1445,6 +1440,11 @@ function googleToolCallExtraContent(thoughtSignature: string | undefined): Googl
 	return { google: { thought_signature: thoughtSignature } };
 }
 
+/**
+ * The reasoning replay data of one assistant message: the first `reasoning_details` (or, for older sessions, the
+ * encrypted details on its tool calls), else the latest Copilot `reasoning_opaque`, else the reasoning field of
+ * the first thinking block with text.
+ */
 function resolveReasoningReplay(
 	thinkingBlocks: ThinkingContent[],
 	toolCalls: ToolCall[],
