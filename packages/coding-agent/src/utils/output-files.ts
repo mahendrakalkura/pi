@@ -36,8 +36,10 @@ const STAT_FIELD_AFTER_COMMAND = 3;
 /**
  * What tells a Linux process apart from every other process that shares the temp directory: the boot, the process's
  * start time in clock ticks since that boot (field 22 of `/proc/<pid>/stat`), and its PID namespace.
+ * `canCheckStartTimes` tells whether `/proc/<pid>` shows the processes of this PID namespace, so that the start time of
+ * another process in it can be read there.
  */
-type ProcessIdentity = { boot: string; start: string; namespace: string };
+type ProcessIdentity = { boot: string; start: string; namespace: string; canCheckStartTimes: boolean };
 
 /** This process's output directory, per temp directory (the temp directory can change, as in tests). */
 let outputDir: { base: string; dir: string } | undefined;
@@ -94,9 +96,10 @@ function removeStaleOutputDirs(base: string, own: string, identity: ProcessIdent
  * Linux a PID alone does not tell: the PID may belong to a later process now, and a process in a container that shares
  * the temp directory has a PID in its own namespace that this process cannot see. So the process has ended only when
  * it ran in an earlier boot, or when it ran in this boot and PID namespace and `/proc/<pid>/stat` is missing or shows a
- * different start time. A directory of another PID namespace is kept while the boot lasts. A directory named with the
- * Linux identity is kept when this process cannot read its own, because its PID may belong to a namespace this
- * process cannot see. A directory named without the Linux identity falls back to signalling the PID.
+ * different start time. A directory of another PID namespace is kept while the boot lasts, and so is one of this PID
+ * namespace when `/proc/<pid>` does not show this namespace's processes. A directory named with the Linux identity is
+ * kept when this process cannot read its own, because its PID may belong to a namespace this process cannot see. A
+ * directory named without the Linux identity falls back to signalling the PID.
  */
 function hasEnded(fields: string[], identity: ProcessIdentity | undefined): boolean {
 	const pid = Number(fields[0]);
@@ -105,14 +108,15 @@ function hasEnded(fields: string[], identity: ProcessIdentity | undefined): bool
 	if (!identity) return false;
 	const [, boot, start, namespace] = fields;
 	if (boot !== identity.boot) return true;
-	if (namespace !== identity.namespace) return false;
+	if (namespace !== identity.namespace || !identity.canCheckStartTimes) return false;
 	return readStartTime(String(pid)) !== start;
 }
 
 /**
- * This process's identity on Linux, or undefined where `/proc` does not provide it. It is undefined too when
- * `/proc/<pid>/stat` for this process's own PID shows another process than `/proc/self/stat`: the PID namespace has no
- * `/proc` of its own (`unshare --pid` without `--mount-proc`), so `/proc/<pid>` of another Pi in it is not that Pi.
+ * This process's identity on Linux, read from `/proc/self`, or undefined where `/proc` does not provide it. Start times
+ * cannot be checked when `/proc/<pid>/stat` for this process's own PID shows another process than `/proc/self/stat`:
+ * the PID namespace has no `/proc` of its own (`unshare --pid` without `--mount-proc`), so `/proc/<pid>` of another Pi
+ * in it is not that Pi. The identity still names this process's directory, so a Pi outside the namespace keeps it.
  */
 function readOwnIdentity(): ProcessIdentity | undefined {
 	if (process.platform !== "linux") return undefined;
@@ -121,8 +125,7 @@ function readOwnIdentity(): ProcessIdentity | undefined {
 		const namespace = /^pid:\[(\d+)\]$/.exec(readlinkSync("/proc/self/ns/pid"))?.[1];
 		const start = readStartTime("self");
 		if (!/^[0-9a-f]+$/.test(boot) || !namespace || !start) return undefined;
-		if (readStartTime(String(process.pid)) !== start) return undefined;
-		return { boot, start, namespace };
+		return { boot, start, namespace, canCheckStartTimes: readStartTime(String(process.pid)) === start };
 	} catch {
 		return undefined;
 	}

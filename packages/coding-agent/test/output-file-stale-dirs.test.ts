@@ -200,19 +200,42 @@ describe.skipIf(process.platform !== "linux")("an output directory of another pr
 		expect(existsSync(join(tempRoot, name))).toBe(true);
 	});
 
+	/** Make /proc/<pid> of this process's PID show a later start time than /proc/self, as a parent namespace's /proc does. */
+	function showAnotherProcessAtOwnPid(id: Identity): void {
+		const stat = readFileSync("/proc/self/stat", "utf8");
+		const fields = stat.slice(`${id.pid} (${comm("self")}) `.length).split(" ");
+		fields[START_TIME_AFTER_COMMAND] = later(id.start);
+		procfs.files.set(`/proc/${id.pid}/stat`, `${id.pid} (${comm("self")}) ${fields.join(" ")}`);
+	}
+
 	// review-round5 R8: in a PID namespace without its own /proc (`unshare --pid` without `--mount-proc`),
 	// /proc/<pid> shows a process of the parent namespace, so a live directory of this namespace counted as ended.
+	// review-round6 B1: this process still names its own directory with the identity /proc/self shows, so a host Pi
+	// keeps it for the boot instead of signalling a PID of this namespace.
 	it("is kept when /proc/<pid> of this process's PID shows another process", async () => {
 		const id = identity();
 		const name = outputDir([id.pid, id.boot, id.start, id.namespace]);
-		const stat = readFileSync("/proc/self/stat", "utf8");
-		const fields = stat.slice(`${id.pid} (${comm("self")}) `.length).split(" ");
-		fields[19] = later(id.start);
-		procfs.files.set(`/proc/${id.pid}/stat`, `${id.pid} (${comm("self")}) ${fields.join(" ")}`);
+		showAnotherProcessAtOwnPid(id);
 
 		const path = await writeOutputFile("pi-test", ".log", "output");
 
-		expect(basename(dirname(path))).toMatch(new RegExp(`^pi-output-${id.pid}-[A-Za-z0-9]{6}$`));
+		expect(basename(dirname(path))).toMatch(
+			new RegExp(`^pi-output-${id.pid}-${id.boot}-${id.start}-${id.namespace}-[A-Za-z0-9]{6}$`),
+		);
+		expect(existsSync(join(tempRoot, name))).toBe(true);
+	});
+
+	// review-round6 B1: /proc/<pid> of another Pi in this namespace is not that Pi, so a missing entry proves nothing.
+	it("is kept when its process has no /proc entry while /proc/<pid> shows another namespace", async () => {
+		const id = identity();
+		const name = outputDir([id.dead, id.boot, id.start, id.namespace]);
+		showAnotherProcessAtOwnPid(id);
+
+		const path = await writeOutputFile("pi-test", ".log", "output");
+
+		expect(basename(dirname(path))).toMatch(
+			new RegExp(`^pi-output-${id.pid}-${id.boot}-${id.start}-${id.namespace}-[A-Za-z0-9]{6}$`),
+		);
 		expect(existsSync(join(tempRoot, name))).toBe(true);
 	});
 
