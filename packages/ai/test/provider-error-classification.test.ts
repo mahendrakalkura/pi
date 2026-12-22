@@ -7,6 +7,10 @@ import { isRetryableAssistantError } from "../src/utils/retry.ts";
 
 const failed = (errorMessage: string) => fauxAssistantMessage("", { stopReason: "error", errorMessage });
 
+// Groq's HTTP 413 for one request larger than the tier's tokens-per-minute budget. Shrinking the request recovers it.
+const GROQ_TPM_REQUEST_TOO_LARGE =
+	"Request too large for model `openai/gpt-oss-120b` in organization `org_01jxyz` service tier `on_demand` on tokens per minute (TPM): Limit 8000, Requested 10974, please reduce your message size and try again. Need more tokens? Upgrade to Dev Tier today at https://console.groq.com/settings/billing";
+
 const DASHSCOPE_THROTTLE =
 	'429: {"error":{"message":"Allocated quota exceeded, please increase your quota limit.","type":"insufficient_quota","code":"Throttling.AllocationQuota"}}';
 
@@ -62,6 +66,9 @@ describe("context overflow classification", () => {
 		"prompt is too long: 213462 tokens > 200000 maximum",
 		"413 request entity too large",
 		"400 too many tokens in the prompt",
+		// Groq's 413 names its per-minute limit, but the request alone is too large: the raw SDK and formatted forms.
+		`413 ${GROQ_TPM_REQUEST_TOO_LARGE}`,
+		`groq API error (413): {"error":{"message":"${GROQ_TPM_REQUEST_TOO_LARGE}","type":"tokens","code":"rate_limit_exceeded"}}`,
 	])("still treats %s as overflow", (errorMessage) => {
 		expect(isContextOverflow(failed(errorMessage), 128000)).toBe(true);
 	});

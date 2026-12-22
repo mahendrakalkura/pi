@@ -1,5 +1,9 @@
 import type { AssistantMessage } from "../types.ts";
 
+// HTTP 413 means request-size overflow regardless of provider or body text.
+// Match raw SDK errors and formatProviderError's prefix, not a status mentioned in the body.
+const HTTP_413_PATTERN = /^(?:[\w -]+ API error \(413\):|413(?:\s|:|$))/i;
+
 /**
  * Regex patterns to detect context overflow errors from different providers.
  *
@@ -67,9 +71,7 @@ const OVERFLOW_PATTERNS = [
 	/context[_ ]length[_ ]exceeded/i, // Generic fallback
 	/too many tokens/i, // Generic fallback
 	/token limit exceeded/i, // Generic fallback
-	// HTTP 413 means request-size overflow regardless of provider or body text.
-	// Match raw SDK errors and formatProviderError's prefix, not a status mentioned in the body.
-	/^(?:[\w -]+ API error \(413\):|413(?:\s|:|$))/i,
+	HTTP_413_PATTERN,
 ];
 
 const CEREBRAS_BODYLESS_OVERFLOW_PATTERN = /^4(?:00|13)\s*(?:status code)?\s*\(no body\)/i;
@@ -88,11 +90,22 @@ const NON_OVERFLOW_PATTERNS = [
 	/rate limit/i, // Generic rate limiting
 	/too many requests/i, // Generic HTTP 429 style
 	// A rate or quota limit whose text also says "too many tokens" or "token limit exceeded" (#12382): HTTP 429, quota
-	// error codes, and per-minute or per-day token and request limits.
+	// error codes, and per-minute or per-day token and request limits (TOKEN_RATE_LIMIT_PATTERN).
 	/^(?:[\w -]+ API error \(429\):|429(?:\s|:|$))/i,
 	/(?<![a-z0-9_])(?:insufficient_quota|quota_exceeded|usage_limit_reached)(?![a-z0-9_])/i,
-	/(?<![a-z0-9_])(?:tokens? per (?:minute|day)|[tr]p[md])(?![a-z0-9_])/i,
 ];
+
+/**
+ * A per-minute or per-day token or request limit, which is not an overflow, unless the status is HTTP 413. Groq answers
+ * 413 "Request too large ... on tokens per minute (TPM)" when one request alone exceeds that limit, and only a smaller
+ * request recovers from it.
+ */
+const TOKEN_RATE_LIMIT_PATTERN = /(?<![a-z0-9_])(?:tokens? per (?:minute|day)|[tr]p[md])(?![a-z0-9_])/i;
+
+function isNonOverflowError(errorMessage: string): boolean {
+	if (NON_OVERFLOW_PATTERNS.some((p) => p.test(errorMessage))) return true;
+	return TOKEN_RATE_LIMIT_PATTERN.test(errorMessage) && !HTTP_413_PATTERN.test(errorMessage);
+}
 
 /**
  * Check if an assistant message represents a context overflow error.
@@ -155,8 +168,7 @@ export function isContextOverflow(message: AssistantMessage, contextWindow?: num
 	// Case 1: Check error message patterns
 	if (message.stopReason === "error" && message.errorMessage) {
 		// Skip messages matching known non-overflow patterns (e.g. throttling / rate-limit)
-		const isNonOverflow = NON_OVERFLOW_PATTERNS.some((p) => p.test(message.errorMessage!));
-		if (!isNonOverflow) {
+		if (!isNonOverflowError(message.errorMessage)) {
 			if (OVERFLOW_PATTERNS.some((p) => p.test(message.errorMessage!))) {
 				return true;
 			}
