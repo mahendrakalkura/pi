@@ -2,11 +2,11 @@ import assert from "node:assert";
 import { describe, it } from "node:test";
 import { Text } from "../src/components/text.ts";
 import { deleteKittyImage, encodeKitty } from "../src/terminal-image.ts";
-import { type Component, Container, markStableRender } from "../src/tui.ts";
+import { type Component, Container } from "../src/tui.ts";
 import { TuiMainScreen } from "../src/tui-main-screen.ts";
 import { VirtualTerminal } from "./virtual-terminal.ts";
 
-/** Declared stable, and keeps that promise: a new array whenever its lines change. */
+/** Returns a new array whenever its lines change. */
 class Stable implements Component {
 	private lines: string[];
 	constructor(...lines: string[]) {
@@ -20,7 +20,6 @@ class Stable implements Component {
 	}
 	invalidate(): void {}
 }
-markStableRender(Stable);
 
 class LoggingTerminal extends VirtualTerminal {
 	writes = "";

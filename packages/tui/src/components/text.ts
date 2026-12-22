@@ -1,4 +1,4 @@
-import type { Component } from "../tui.ts";
+import { type Component, markReportsChanges, reportRenderChange } from "../tui.ts";
 import { applyBackgroundToLine, flattenLines, visibleWidth, wrapTextWithAnsi } from "../utils.ts";
 
 /**
@@ -29,6 +29,7 @@ export class Text implements Component {
 		this.cachedText = undefined;
 		this.cachedWidth = undefined;
 		this.cachedLines = undefined;
+		reportRenderChange(this);
 	}
 
 	setCustomBgFn(customBgFn?: (text: string) => string): void {
@@ -36,6 +37,7 @@ export class Text implements Component {
 		this.cachedText = undefined;
 		this.cachedWidth = undefined;
 		this.cachedLines = undefined;
+		reportRenderChange(this);
 	}
 
 	setPaddingX(paddingX: number): void {
@@ -47,6 +49,7 @@ export class Text implements Component {
 		this.cachedText = undefined;
 		this.cachedWidth = undefined;
 		this.cachedLines = undefined;
+		reportRenderChange(this);
 	}
 
 	render(width: number): readonly string[] {
@@ -113,3 +116,5 @@ export class Text implements Component {
 		return result.length > 0 ? result : [""];
 	}
 }
+
+markReportsChanges(Text);

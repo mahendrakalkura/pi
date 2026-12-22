@@ -5,7 +5,12 @@ import {
 	getCapabilities,
 	Image,
 	MouseRegion,
+	markReportsChanges,
+	renderChildFor,
+	reportRenderChange,
+	reportsChanges,
 	Spacer,
+	setSubtreeReportsChanges,
 	Text,
 	type TUI,
 	type TuiMouseEvent,
@@ -188,6 +193,8 @@ export class ToolExecutionComponent extends Container {
 		if (args === this.args) return false;
 		this.args = args;
 		this.argsPending = true;
+		// The containers this is in keep its lines until told of a change: without this they would draw the old arguments.
+		reportRenderChange(this);
 		this.ui.requestRender();
 		return true;
 	}
@@ -252,19 +259,26 @@ export class ToolExecutionComponent extends Container {
 	override render(width: number): readonly string[] {
 		if (this.argsPending) this.updateDisplay();
 		if (this.hideComponent) {
+			this.noteRendered();
 			this.selfLines = undefined;
 			return this.emptyLines;
 		}
 
 		if (this.hasRendererDefinition() && this.getRenderShell() === "self") {
+			this.noteRendered();
 			// Every part returns the same array while its lines are unchanged, so the same arrays are the same lines.
-			const parts = [this.selfRenderContainer.render(width)];
+			const parts = [renderChildFor(this, this.selfRenderContainer, width)];
+			let reports = reportsChanges(this.selfRenderContainer);
 			for (let i = 0; i < this.imageComponents.length; i++) {
 				const spacer = this.imageSpacers[i];
-				if (spacer) parts.push(spacer.render(width));
+				if (spacer) parts.push(renderChildFor(this, spacer, width));
 				const imageComponent = this.imageComponents[i];
-				if (imageComponent) parts.push(imageComponent.render(width));
+				if (imageComponent) {
+					parts.push(renderChildFor(this, imageComponent, width));
+					if (!reportsChanges(imageComponent)) reports = false;
+				}
 			}
+			setSubtreeReportsChanges(this, reports);
 			const contentLines = parts[0]!;
 			this.selfRenderHeight = contentLines.length;
 			const previous = this.selfLines?.parts;
@@ -423,6 +437,7 @@ export class ToolExecutionComponent extends Container {
 		if (this.hasRendererDefinition() && !hasContent && this.imageComponents.length === 0) {
 			this.hideComponent = true;
 		}
+		reportRenderChange(this);
 	}
 
 	private getTextOutput(): string {
@@ -442,3 +457,5 @@ export class ToolExecutionComponent extends Container {
 		return text;
 	}
 }
+
+markReportsChanges(ToolExecutionComponent);

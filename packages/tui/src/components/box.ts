@@ -2,7 +2,12 @@ import {
 	type ChildLines,
 	type Component,
 	dispatchMouseToChildLines,
+	markReportsChanges,
 	renderChildLines,
+	reportRenderChange,
+	reportsChanges,
+	setRenderOwner,
+	setSubtreeReportsChanges,
 	type TuiMouseDispatchResult,
 	type TuiMouseEvent,
 } from "../tui.ts";
@@ -18,7 +23,7 @@ type RenderCache = {
  * Box component - a container that applies padding and background to all children
  */
 export class Box implements Component {
-	children: Component[] = [];
+	private childList: Component[] = [];
 	private paddingX: number;
 	private paddingY: number;
 	private bgFn?: (text: string) => string;
@@ -34,21 +39,42 @@ export class Box implements Component {
 		this.bgFn = bgFn;
 	}
 
+	/** The children. Using the array, which may change it, is reported as a change (markReportsChanges()). */
+	get children(): Component[] {
+		reportRenderChange(this);
+		return this.childList;
+	}
+
+	set children(children: Component[]) {
+		this.childList = children;
+		reportRenderChange(this);
+	}
+
+	/**
+	 * The children, without reporting a use: a subclass that defines `children` as a property of its own (a class field in
+	 * JavaScript) has its array read, and is then rendered as one that does not report its changes.
+	 */
+	private ownChildren(): Component[] {
+		return Object.hasOwn(this, "children") ? (this as { children: Component[] }).children : this.childList;
+	}
+
 	addChild(component: Component): void {
-		this.children.push(component);
+		this.ownChildren().push(component);
 		this.invalidateCache();
 	}
 
 	removeChild(component: Component): void {
-		const index = this.children.indexOf(component);
+		const children = this.ownChildren();
+		const index = children.indexOf(component);
 		if (index !== -1) {
-			this.children.splice(index, 1);
+			children.splice(index, 1);
 			this.invalidateCache();
 		}
 	}
 
 	clear(): void {
-		this.children = [];
+		if (Object.hasOwn(this, "children")) (this as { children: Component[] }).children = [];
+		else this.childList = [];
 		this.invalidateCache();
 	}
 
@@ -59,6 +85,7 @@ export class Box implements Component {
 	setBgFn(bgFn?: (text: string) => string): void {
 		this.bgFn = bgFn;
 		this.cache = undefined;
+		reportRenderChange(this);
 	}
 
 	setPaddingX(paddingX: number): void {
@@ -70,11 +97,12 @@ export class Box implements Component {
 	private invalidateCache(): void {
 		this.cache = undefined;
 		this.childLines = undefined;
+		reportRenderChange(this);
 	}
 
 	invalidate(): void {
 		this.invalidateCache();
-		for (const child of this.children) {
+		for (const child of this.ownChildren()) {
 			child.invalidate?.();
 		}
 	}
@@ -88,12 +116,14 @@ export class Box implements Component {
 		const layout =
 			this.childLines?.width === contentWidth
 				? this.childLines
-				: renderChildLines(this.children, contentWidth, undefined);
+				: renderChildLines(this.ownChildren(), contentWidth, undefined);
 		return dispatchMouseToChildLines(layout, { ...event, x: contentX, y: contentY, width: contentWidth });
 	}
 
 	render(width: number): readonly string[] {
-		if (this.children.length === 0) {
+		const children = this.ownChildren();
+		if (children.length === 0) {
+			setSubtreeReportsChanges(this, children === this.childList);
 			return this.emptyLines;
 		}
 
@@ -101,8 +131,11 @@ export class Box implements Component {
 
 		// Keep the child lines unpadded: unchanged children keep their line array, so the cache check
 		// below is one identity comparison. Padding here would create new strings every frame.
-		this.childLines = renderChildLines(this.children, contentWidth, this.childLines);
+		for (const child of children) setRenderOwner(child, this);
+		this.childLines = renderChildLines(children, contentWidth, this.childLines);
 		const childLines = this.childLines.joinLines();
+		// (Told of the children's changes; its own are reported only if theirs all are.)
+		setSubtreeReportsChanges(this, children === this.childList && children.every((child) => reportsChanges(child)));
 
 		if (childLines.length === 0) {
 			return this.emptyLines;
@@ -163,3 +196,5 @@ export class Box implements Component {
 		return this.bgFn ? this.bgFn(padded) : padded;
 	}
 }
+
+markReportsChanges(Box);

@@ -5,6 +5,8 @@
 
 import {
 	type Component,
+	markReportsChanges,
+	reportRenderChange,
 	Text,
 	truncateToWidth,
 	visibleWidth,
@@ -156,5 +158,8 @@ export class VisualLinePreview implements Component {
 	invalidate(): void {
 		this.cachedWidth = undefined;
 		this.cachedLines = undefined;
+		reportRenderChange(this);
 	}
 }
+
+markReportsChanges(VisualLinePreview);

@@ -657,31 +657,240 @@ export function dispatchMouseToChildLines(
 }
 
 /**
+ * The first row whose line may differ between `before` and `after`, two renders of the same container at one width:
+ * Infinity when every row is the same. Entries that are the same object, nested child lines that are the same object,
+ * and line arrays with the same lines are the same rows; only a changed entry's lines are compared.
+ */
+export function firstChangedRow(before: ChildLines, after: ChildLines): number {
+	if (before === after) return Number.POSITIVE_INFINITY;
+	let row = 0;
+	const count = Math.min(before.entries.length, after.entries.length);
+	for (let index = 0; index < count; index++) {
+		const a = before.entries[index]!;
+		const b = after.entries[index]!;
+		if (a !== b) {
+			if (before.children[index] !== after.children[index]) return row;
+			if (a.kind === "nested" && b.kind === "nested") {
+				const changed = firstChangedRow(a.childLines, b.childLines);
+				if (changed !== Number.POSITIVE_INFINITY) return row + changed;
+			} else if (a.kind === "lines" && b.kind === "lines") {
+				if (a.lines !== b.lines) {
+					const common = Math.min(a.lines.length, b.lines.length);
+					let line = 0;
+					while (line < common && a.lines[line] === b.lines[line]) line++;
+					if (line < common || a.lines.length !== b.lines.length) return row + line;
+				}
+			} else {
+				return row;
+			}
+		}
+		row += entryHeight(a);
+	}
+	return before.entries.length === after.entries.length ? Number.POSITIVE_INFINITY : row;
+}
+
+/**
+ * Components whose lines change only in ways they report (markReportsChanges()), by their render(). A plain Container's
+ * is Container.prototype.render.
+ */
+const reportingRenders = new WeakSet<Component["render"]>();
+
+/**
+ * Composite components (a Container, a Box, a MouseRegion) whose last render had a component inside them that does not
+ * report its changes: their lines may change unreported.
+ */
+const unreportedSubtrees = new WeakSet<Component>();
+
+/** The components that render each component's lines into theirs, told of its changes (reportRenderChange()). */
+const renderOwners = new WeakMap<Component, Component | Component[]>();
+
+/** The Container method that takes a child's report (Container[CHILD_CHANGED]). */
+const CHILD_CHANGED = Symbol("pi-tui.childChanged");
+
+/** How many reported children a Container lists before it renders all of them again instead. */
+const LISTED_CHANGES = 64;
+
+/**
+ * Declares that the components of a class report every change to their lines: each call that changes what render() returns
+ * (other than a change of width) calls reportRenderChange() on the component. The containers they are in then render them
+ * again only when they reported a change, instead of every frame: a frame then costs time in proportion to what changed, not
+ * to the length of the transcript. A subclass that overrides render() is not covered: it declares this itself if it does the
+ * same. A Container that does not override render() reports its changes: its lines are its children's, and it reports
+ * changes to its children (addChild(), removeChild(), clear(), and any use of `children`, which may change the array).
+ * Components that do not declare it are rendered again on every frame, as before.
+ */
+export function markReportsChanges(componentClass: { prototype: Component }): void {
+	reportingRenders.add(componentClass.prototype.render);
+}
+
+let changeReportsUsed = true;
+
+/** For tests: false renders every child of every container on every render, as when no component reported its changes. */
+export function setChangeReportsForTest(enabled: boolean): void {
+	changeReportsUsed = enabled;
+}
+
+/**
+ * Whether every change to `component`'s lines is reported (markReportsChanges()), including those of the components inside
+ * it, as of its last render.
+ */
+export function reportsChanges(component: Component): boolean {
+	return changeReportsUsed && reportingRenders.has(component.render) && !unreportedSubtrees.has(component);
+}
+
+/**
+ * Records whether every component inside `component` reported its changes at its last render (reportsChanges()): for a
+ * component that renders others' lines into its own and declares markReportsChanges(), after each render.
+ */
+export function setSubtreeReportsChanges(component: Component, reports: boolean): void {
+	if (reports) unreportedSubtrees.delete(component);
+	else unreportedSubtrees.add(component);
+}
+
+/** Records that `owner` renders `child`'s lines into its own: `owner` is told of `child`'s reported changes. */
+export function setRenderOwner(child: Component, owner: Component): void {
+	const owners = renderOwners.get(child);
+	if (owners === owner) return;
+	if (owners === undefined) renderOwners.set(child, owner);
+	else if (Array.isArray(owners)) {
+		if (!owners.includes(owner)) owners.push(owner);
+	} else renderOwners.set(child, [owners, owner]);
+}
+
+function dropRenderOwner(child: Component, owner: Component): void {
+	const owners = renderOwners.get(child);
+	if (owners === owner) renderOwners.delete(child);
+	else if (Array.isArray(owners)) {
+		const index = owners.indexOf(owner);
+		if (index !== -1) owners.splice(index, 1);
+	}
+}
+
+/** `child.render(width)` for `owner`, which renders `child`'s lines into its own: `owner` is told of `child`'s changes. */
+export function renderChildFor(owner: Component, child: Component, width: number): readonly string[] {
+	setRenderOwner(child, owner);
+	return child.render(width);
+}
+
+/**
+ * Reports that `component`'s lines may have changed (markReportsChanges()): the components that render them into theirs
+ * render it again at their next render.
+ */
+export function reportRenderChange(component: Component): void {
+	const owners = renderOwners.get(component);
+	if (owners === undefined) return;
+	if (Array.isArray(owners)) {
+		for (const owner of owners.slice()) notifyOwner(owner, component);
+	} else notifyOwner(owners, component);
+}
+
+function notifyOwner(owner: Component, child: Component): void {
+	if (owner instanceof Container) owner[CHILD_CHANGED](child);
+	else reportRenderChange(owner);
+}
+
+/**
  * Container - a component that contains other components
  */
 export class Container implements Component {
-	children: Component[] = [];
+	private childList: Component[] = [];
 	private childLines?: ChildLines;
+	/**
+	 * Whether each child of `childLines` reported its changes at its last render (reportsChanges()), and the indexes of
+	 * those that did not, in order.
+	 */
+	private childReports: boolean[] = [];
+	private unreportedChildren: number[] = [];
+	/** The children that reported a change since the last render (reportRenderChange()), up to LISTED_CHANGES. */
+	private changedChildren: Component[] = [];
+	/** The next render renders every child again: more children reported a change than are listed, or invalidate(). */
+	private renderAllChildren = false;
+	/** `children` was used, by which the array may have been changed: it is compared with the children rendered. */
+	private childrenUsed = false;
+	/** This container's owners were told of a change since its last render. */
+	private changeReported = false;
+
+	/**
+	 * The children. Changing the array (or using it, which may change it) is a change to this container's lines, reported
+	 * to the containers it is in (markReportsChanges()).
+	 */
+	get children(): Component[] {
+		this.noteChildrenUsed();
+		return this.childList;
+	}
+
+	set children(children: Component[]) {
+		this.childList = children;
+		this.noteChildrenUsed();
+	}
+
+	/**
+	 * The children, without reporting a use: a subclass that defines `children` as a property of its own (a class field in
+	 * JavaScript) has its array read, and is then rendered as one that does not report its changes.
+	 */
+	private ownChildren(): Component[] {
+		return Object.hasOwn(this, "children") ? (this as { children: Component[] }).children : this.childList;
+	}
+
+	private noteChildrenUsed(): void {
+		this.childrenUsed = true;
+		this.reportChange();
+	}
+
+	/** Tells the containers this is in that its lines may have changed, once until its next render. */
+	private reportChange(): void {
+		if (this.changeReported) return;
+		this.changeReported = true;
+		reportRenderChange(this);
+	}
+
+	/**
+	 * For a render() override that renders without super.render(): what this container is told after it is reported to
+	 * the containers it is in again (reportRenderChange()), as after a render.
+	 */
+	protected noteRendered(): void {
+		this.changeReported = false;
+	}
+
+	/** A child reported a change (reportRenderChange()). */
+	[CHILD_CHANGED](child: Component): void {
+		if (this.childLines !== undefined && !this.renderAllChildren) {
+			const changed = this.changedChildren;
+			if (changed[changed.length - 1] !== child) {
+				if (changed.length < LISTED_CHANGES) changed.push(child);
+				else this.renderAllChildren = true;
+			}
+		}
+		this.reportChange();
+	}
 
 	addChild(component: Component): void {
-		this.children.push(component);
+		this.ownChildren().push(component);
+		this.noteChildrenUsed();
 	}
 
 	removeChild(component: Component): void {
-		const index = this.children.indexOf(component);
+		const children = this.ownChildren();
+		const index = children.indexOf(component);
 		if (index !== -1) {
-			this.children.splice(index, 1);
+			children.splice(index, 1);
+			this.noteChildrenUsed();
 		}
 	}
 
 	clear(): void {
-		this.children = [];
+		if (Object.hasOwn(this, "children")) (this as { children: Component[] }).children = [];
+		else this.childList = [];
+		this.noteChildrenUsed();
 	}
 
 	invalidate(): void {
-		for (const child of this.children) {
+		this.renderAllChildren = true;
+		this.changedChildren = [];
+		for (const child of this.ownChildren()) {
 			child.invalidate?.();
 		}
+		this.reportChange();
 	}
 
 	handleMouse(event: TuiMouseEvent): TuiMouseDispatchResult | undefined {
@@ -689,7 +898,7 @@ export class Container implements Component {
 		const layout =
 			this.childLines?.width === event.width
 				? this.childLines
-				: renderChildLines(this.children, event.width, undefined);
+				: renderChildLines(this.ownChildren(), event.width, undefined);
 		const result = dispatchMouseToChildLines(layout, event);
 		if (result?.focus && (this as Component).handleInput) return { ...result, focusTarget: this };
 		return result;
@@ -705,8 +914,126 @@ export class Container implements Component {
 	 * it is not public and no subclass method can take its place by name.
 	 */
 	[RENDER_CHILD_LINES](width: number): ChildLines {
-		this.childLines = renderChildLines(this.children, width, this.childLines);
+		this.childLines = this.renderReportedChildLines(width);
 		return this.childLines;
+	}
+
+	/**
+	 * renderChildLines() that renders only these children again: those that reported a change since the last render, those
+	 * that do not report their changes (reportsChanges()), and those from the first place where the children are not the
+	 * ones rendered the last time. The other children keep their entries, which are neither rendered nor compared, so a
+	 * frame costs time in proportion to what changed, not to the number of children. Every child is rendered after a change
+	 * of width, invalidate(), more reports than are listed, and while change reports are off (setChangeReportsForTest()).
+	 */
+	private renderReportedChildLines(width: number): ChildLines {
+		this.changeReported = false;
+		const children = this.ownChildren();
+		const shadowed = children !== this.childList;
+		const previous = this.childLines;
+		// (Reports made while this renders are for the next render.)
+		const changed = this.changedChildren;
+		if (changed.length > 0) this.changedChildren = [];
+		const childrenUsed = this.childrenUsed;
+		this.childrenUsed = false;
+		const renderAll = this.renderAllChildren;
+		this.renderAllChildren = false;
+
+		if (previous === undefined || previous.width !== width || renderAll || shadowed || !changeReportsUsed) {
+			for (const child of children) setRenderOwner(child, this);
+			const childLines = renderChildLines(children, width, previous);
+			this.childReports = children.map((child) => reportsChanges(child));
+			this.noteChildReports(shadowed);
+			return childLines;
+		}
+
+		const count = children.length;
+		const previousChildren = previous.children;
+		const previousCount = previousChildren.length;
+		// From `tail` on, the children may not be those rendered at the same places.
+		let tail = count;
+		if (childrenUsed || count !== previousCount) {
+			const common = Math.min(count, previousCount);
+			let index = 0;
+			while (index < common && children[index] === previousChildren[index]) index++;
+			if (index < common || count !== previousCount) tail = index;
+		}
+
+		// The children before `tail` to render again: those reported, and those that do not report their changes.
+		let again: number[] = [];
+		for (const child of changed) {
+			const index = previousChildren.lastIndexOf(child);
+			if (index === -1) dropRenderOwner(child, this);
+			else if (index < tail) again.push(index);
+		}
+		for (const index of this.unreportedChildren) {
+			if (index >= tail) break;
+			again.push(index);
+		}
+		if (again.length > 1) {
+			again.sort((a, b) => a - b);
+			again = again.filter((index, i) => i === 0 || index !== again[i - 1]);
+		}
+
+		// Collected from the first changed child on; before it, previous.entries holds this render's output.
+		let entries: ChildEntry[] | undefined;
+		let reportsChanged = false;
+		for (const index of again) {
+			const child = children[index]!;
+			setRenderOwner(child, this);
+			const previousEntry = previous.entries[index]!;
+			const entry = renderEntry(child, width, previousEntry);
+			const reports = reportsChanges(child);
+			if (reports !== this.childReports[index]) {
+				this.childReports[index] = reports;
+				reportsChanged = true;
+			}
+			if (entry === previousEntry) continue;
+			if (entry.kind === "lines" && previousEntry.kind === "lines" && sameLines(entry.lines, previousEntry.lines)) {
+				// (As renderChildLines(): compared by identity from the next render on.)
+				(entries ?? previous.entries)[index] = entry;
+				continue;
+			}
+			entries ??= previous.entries.slice(0, tail);
+			entries[index] = entry;
+		}
+
+		if (tail < count || tail < previousCount) {
+			// The children from `tail` on: one rendered before (anywhere from `tail` on) that reports its changes and reported
+			// none is taken as it was, the others are rendered.
+			const moved = new Map<Component, number>();
+			for (let i = previousCount - 1; i >= tail; i--) moved.set(previousChildren[i]!, i);
+			const changedSet = changed.length > 0 ? new Set(changed) : undefined;
+			const previousReports = this.childReports;
+			const reports = previousReports.slice(0, tail);
+			entries ??= previous.entries.slice(0, tail);
+			for (let i = tail; i < count; i++) {
+				const child = children[i]!;
+				const from = moved.get(child);
+				if (from !== undefined) moved.delete(child);
+				if (from !== undefined && previousReports[from] === true && changedSet?.has(child) !== true) {
+					entries.push(previous.entries[from]!);
+					reports.push(true);
+					continue;
+				}
+				setRenderOwner(child, this);
+				entries.push(renderEntry(child, width, from === undefined ? undefined : previous.entries[from]));
+				reports.push(reportsChanges(child));
+			}
+			this.childReports = reports;
+			reportsChanged = true;
+		}
+
+		if (reportsChanged) this.noteChildReports(shadowed);
+		else setSubtreeReportsChanges(this, this.unreportedChildren.length === 0);
+		return entries === undefined ? previous : new ChildLines(width, children.slice(), entries);
+	}
+
+	/** Lists the children that do not report their changes (childReports), and records whether all of them do. */
+	private noteChildReports(shadowed: boolean): void {
+		const unreported: number[] = [];
+		for (let i = 0; i < this.childReports.length; i++) if (!this.childReports[i]) unreported.push(i);
+		this.unreportedChildren = unreported;
+		setSubtreeReportsChanges(this, !shadowed && unreported.length === 0);
 	}
 
 	/** The child lines of the last render, read by getRenderedChildLines. */
@@ -718,6 +1045,15 @@ export class Container implements Component {
 // The render() plain containers have; compared by identity, so a later patch of Container.prototype.render counts as
 // a render() of their own.
 const containerRender = Container.prototype.render;
+markReportsChanges(Container);
+
+/**
+ * The child lines a render() of `container` joins, rendered at `width`: for TuiMainScreen, which compares them with those
+ * of the frame before (firstChangedRow()). Undefined when its render() is not Container's own.
+ */
+export function renderPlainChildLines(container: Container, width: number): ChildLines | undefined {
+	return container.render === containerRender ? container[RENDER_CHILD_LINES](width) : undefined;
+}
 
 /** Ends every text line written to the terminal, so styles and hyperlinks never carry into the next line. */
 export const SEGMENT_RESET = "\x1b[0m\x1b]8;;\x07";
