@@ -207,6 +207,61 @@ describe("Bun fetch that sends a request again on a closed kept connection", () 
 	});
 });
 
+// review-round5 R5: the Bedrock adapter rejects a custom fetch ("Custom fetch is not supported by the Amazon Bedrock
+// adapter"), and the provider fetch on Bun is never the global fetch, so a Bedrock request must get no fetch.
+describe("Bedrock provider requests on Bun", () => {
+	afterEach(() => {
+		configureHttpDispatcher();
+	});
+
+	async function bedrockRuntime(fetches: (typeof globalThis.fetch | undefined)[]) {
+		const runtime = getModelRuntime(await createInMemoryModelRegistry(new InMemoryCredentialStore()));
+		runtime.registerProvider("bedrock-provider", {
+			baseUrl: "https://bedrock.test",
+			apiKey: "test-key",
+			api: "bedrock-converse-stream",
+			models: [
+				{
+					id: "bedrock-model",
+					name: "Bedrock Model",
+					reasoning: false,
+					input: ["text"],
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+					contextWindow: 100_000,
+					maxTokens: 1_000,
+				},
+			],
+			streamSimple: (_model, _context, options) => {
+				fetches.push(options?.fetch);
+				const stream = createAssistantMessageEventStream();
+				stream.push({ type: "done", reason: "stop", message: fauxAssistantMessage("ok") });
+				return stream;
+			},
+		});
+		const model = runtime.getModel("bedrock-provider", "bedrock-model");
+		if (!model) throw new Error("bedrock-model is not registered");
+		return { runtime, model };
+	}
+
+	it("sends a Bedrock request with no fetch while other providers get the resending one", async () => {
+		configureHttpDispatcher();
+		expect(getProviderFetch()).toBeDefined();
+		const fetches: (typeof globalThis.fetch | undefined)[] = [];
+		const { runtime, model } = await bedrockRuntime(fetches);
+		await runtime.streamSimple(model, { messages: [] }).result();
+		expect(fetches).toEqual([undefined]);
+	});
+
+	it("still passes a fetch the caller gave", async () => {
+		configureHttpDispatcher();
+		const fetches: (typeof globalThis.fetch | undefined)[] = [];
+		const { runtime, model } = await bedrockRuntime(fetches);
+		const callerFetch = (async () => new Response("caller")) as unknown as typeof globalThis.fetch;
+		await runtime.streamSimple(model, { messages: [] }, { fetch: callerFetch }).result();
+		expect(fetches).toEqual([callerFetch]);
+	});
+});
+
 // #206: the idle timeout Bun's fetch gets instead of its own timer.
 describe("Bun idle timeout fetch", () => {
 	const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
