@@ -733,8 +733,8 @@ const LISTED_CHANGES = 64;
 /**
  * Declares that the components of a class report every change to their lines: each call that changes what render() returns
  * (other than a change of width) calls reportRenderChange() on the component. The containers they are in then render them
- * again only when they reported a change, instead of every frame: a frame then costs time in proportion to what changed, not
- * to the length of the transcript. A subclass that overrides render() is not covered: it declares this itself if it does the
+ * again only when they reported a change, instead of every frame: a frame renders and compares only what changed, while
+ * the arrays of child entries and joined lines it builds still grow with the transcript. A subclass that overrides render() is not covered: it declares this itself if it does the
  * same. A Container that does not override render() reports its changes: its lines are its children's, and it reports
  * changes to its children (addChild(), removeChild(), clear(), and any use of `children`, which may change the array).
  * Components that do not declare it are rendered again on every frame, as before.
@@ -960,8 +960,8 @@ export class Container implements Component {
 	/**
 	 * renderChildLines() that renders only these children again: those that reported a change since the last render, those
 	 * that do not report their changes (reportsChanges()), and those from the first place where the children are not the
-	 * ones rendered the last time. The other children keep their entries, which are neither rendered nor compared, so a
-	 * frame costs time in proportion to what changed, not to the number of children. Every child is rendered after a change
+	 * ones rendered the last time. The other children keep their entries, which are neither rendered nor compared. A new
+	 * ChildLines still copies the arrays of children and entries, which grow with the number of children. Every child is rendered after a change
 	 * of width, invalidate(), more reports than are listed, and while change reports are off (setChangeReportsForTest()).
 	 */
 	private renderReportedChildLines(width: number): ChildLines {

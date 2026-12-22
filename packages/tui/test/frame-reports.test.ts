@@ -22,7 +22,7 @@ import { defaultMarkdownTheme } from "./test-themes.ts";
 import { VirtualTerminal } from "./virtual-terminal.ts";
 
 // Containers render again only the children that reported a change (markReportsChanges()), those that do not report
-// their changes, and those from where the children array changed; a frame then costs time in proportion to what changed.
+// their changes, and those from where the children array changed; a frame then renders and compares only what changed.
 // Whatever changes (streaming, edits to earlier entries as an extension makes them, expand/collapse, theme changes,
 // resizes, scrolling, components that do not report), every frame must be what the same tree renders from nothing, with no
 // caches.

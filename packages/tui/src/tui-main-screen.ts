@@ -226,16 +226,18 @@ export class TuiMainScreen extends TuiBase implements TUI {
 	 * cursor work on the bottom screen. The exceptions, images an overlay hides and a change of the
 	 * hardware cursor setting, are handled below and in setShowHardwareCursor(). Components return the
 	 * same string objects while their output is unchanged, so a row above the screen whose line is the
-	 * same object as last frame takes last frame's result. A frame of a long transcript then does real
-	 * work only for changed lines and the bottom screen, and the diff compares the reused rows by identity.
+	 * same object as last frame takes last frame's result. A frame of a long transcript then does
+	 * per-row work only for changed lines and the bottom screen, and the diff compares the reused rows by
+	 * identity.
 	 *
 	 * The SEGMENT_RESET ending each text line is written with it, not stored: most lines then need
 	 * no change and are kept as the components' own strings instead of a second copy.
 	 *
 	 * The root's child lines, compared with those of the frame before (firstChangedRow()), also say which leading lines are
 	 * what they were: up to the first one changed, above the rows the cursor and overlays are drawn in, this frame and the
-	 * one before. Those rows are taken from the frame before without reading them, and the diff starts after them, so a
-	 * frame costs time in proportion to what changed, not to the length of the transcript.
+	 * one before. Those rows are taken from the frame before without reading them, and the diff starts after them: rendering
+	 * and diffing skip the unchanged entries and rows. Joining the child lines (joinLines()) and copying the unchanged rows
+	 * still take time in proportion to the length of the transcript.
 	 */
 	private prepareFrame(width: number, height: number): PreparedFrame {
 		const childLines = renderPlainChildLines(this, width);
