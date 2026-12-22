@@ -33,6 +33,9 @@ const TERMINAL_REPLY_HEADER_PATTERN = /^\x1b(?:\](?:1[01];|4;\d{1,3};|7501;\?)|P
 const REPLY_TERMINATOR_TIMEOUT_MS = 10_000;
 // Longer than any encoding of one key press, so a paste chunk is never parsed as a key.
 const MAX_KEY_SEQUENCE_LENGTH = 32;
+// With Kitty keyboard flags a Ctrl+C press, its repeats and its release can arrive in one read on a slow link. A read
+// longer than this is never parsed as Ctrl+C, so a paste chunk is not split into sequences.
+const MAX_CTRL_C_READ_LENGTH = 4 * MAX_KEY_SEQUENCE_LENGTH;
 
 function isControlString(data: string): boolean {
 	return data.startsWith(`${ESC}]`) || data.startsWith(`${ESC}P`) || data.startsWith(`${ESC}_`);
@@ -204,6 +207,14 @@ function parseUnmodifiedKittyPrintableCodepoint(sequence: string): number | unde
 	return codepoint >= 32 ? codepoint : undefined;
 }
 
+/** Whether a read holds only Ctrl+C: a press, its repeats or its release, alone or together. */
+function isCtrlCRead(data: string): boolean {
+	if (data.length > MAX_CTRL_C_READ_LENGTH) return false;
+	if (data.length <= MAX_KEY_SEQUENCE_LENGTH && matchesKey(data, "ctrl+c")) return true;
+	const { sequences, remainder } = extractCompleteSequences(data);
+	return remainder === "" && sequences.length > 0 && sequences.every((sequence) => matchesKey(sequence, "ctrl+c"));
+}
+
 function extractCompleteSequences(buffer: string): { sequences: string[]; remainder: string } {
 	const sequences: string[] = [];
 	let pos = 0;
@@ -356,11 +367,11 @@ export class StdinBuffer extends EventEmitter<StdinBufferEventMap> {
 		// terminal reply whose terminator has not come; otherwise both would take it in as content. A paste or a reply
 		// never comes as a read that holds only Ctrl+C. This is not a key binding: the key is passed on, not handled.
 		// A paste has no idle limit. Over SSH or a slow link it can pause for seconds between chunks, and ending it
-		// early would turn the rest into typed keys, Enter included.
+		// early would turn the rest into typed keys, Enter included. With Kitty keyboard flags the press and the
+		// release of Ctrl+C can arrive in one read, which counts as Ctrl+C too.
 		if (
 			(this.pasteMode || (this.buffer.length > 0 && TERMINAL_REPLY_HEADER_PATTERN.test(this.buffer))) &&
-			str.length <= MAX_KEY_SEQUENCE_LENGTH &&
-			matchesKey(str, "ctrl+c")
+			isCtrlCRead(str)
 		) {
 			if (this.pasteMode) {
 				this.endUnterminatedPaste();

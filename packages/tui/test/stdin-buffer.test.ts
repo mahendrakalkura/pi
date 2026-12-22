@@ -720,6 +720,16 @@ describe("StdinBuffer", () => {
 			}
 		});
 
+		it("ends a paste when a Kitty Ctrl+C press and its release arrive in one read", () => {
+			const pressAndRelease = "\x1b[99;5u\x1b[99;5:3u";
+			processInput("\x1b[200~hello");
+			processInput(pressAndRelease);
+			assert.deepStrictEqual(emittedPaste, ["hello"]);
+			assert.deepStrictEqual(emittedSequences, ["\x1b[99;5u", "\x1b[99;5:3u"]);
+			processInput("a");
+			assert.deepStrictEqual(emittedSequences, ["\x1b[99;5u", "\x1b[99;5:3u", "a"]);
+		});
+
 		it("keeps a Ctrl+C byte that is part of a paste chunk", () => {
 			processInput("\x1b[200~a\x03b");
 			processInput("\x03c\x1b[201~");
