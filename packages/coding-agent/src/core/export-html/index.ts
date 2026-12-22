@@ -37,6 +37,8 @@ export interface ExportOptions {
 	themeName?: string;
 	/** Optional tool renderer for custom tools */
 	toolRenderer?: ToolHtmlRenderer;
+	/** Called by exportFromFile() with the warning about the session file, such as damaged lines that were relinked. */
+	onLoadWarning?: (warning: string) => void;
 }
 
 /** Parse a color string to RGB values. Supports hex (#RRGGBB) and rgb(r,g,b) formats. */
@@ -299,6 +301,8 @@ export async function exportFromFile(inputPath: string, options?: ExportOptions 
 	}
 
 	const sm = SessionManager.open(resolvedInputPath);
+	const loadWarning = sm.getLoadWarning();
+	if (loadWarning) opts.onLoadWarning?.(loadWarning);
 
 	const sessionData: SessionData = {
 		header: sm.getHeader(),

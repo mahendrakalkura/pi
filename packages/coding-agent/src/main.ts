@@ -681,7 +681,10 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 		let result: string;
 		try {
 			const outputPath = parsed.messages.length > 0 ? parsed.messages[0] : undefined;
-			result = await exportFromFile(parsed.export, outputPath);
+			result = await exportFromFile(parsed.export, {
+				outputPath,
+				onLoadWarning: (warning) => console.error(chalk.yellow(`Warning: ${warning}`)),
+			});
 		} catch (error: unknown) {
 			const message = error instanceof Error ? error.message : "Failed to export session";
 			console.error(chalk.red(`Error: ${message}`));
