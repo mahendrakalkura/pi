@@ -318,6 +318,49 @@ describe("abort while a prompt is still being checked", () => {
 		expect(getAssistantTexts(harness).at(-1)).toBe("answer B");
 	});
 
+	// review-round5 R4: an input handler for prompt B that called ctx.abort() to stop run A, then waited for A to end,
+	// dropped B, because every abort during B's checks cancelled B.
+	it("keeps a prompt whose input handler aborts the run in progress", async () => {
+		const harness = await createHarness({
+			extensionFactories: [
+				(pi) => {
+					pi.on("input", async (event, ctx) => {
+						if (event.text === "prompt B") {
+							ctx.abort();
+							while (!ctx.isIdle()) await new Promise((resolve) => setTimeout(resolve, 5));
+						}
+						return { action: "continue" };
+					});
+				},
+			],
+		});
+		harnesses.push(harness);
+		harness.setResponses([
+			async (_context, options) => {
+				await new Promise<void>((resolve) => {
+					if (options?.signal?.aborted) resolve();
+					options?.signal?.addEventListener("abort", () => resolve(), { once: true });
+				});
+				return fauxAssistantMessage("run A");
+			},
+			fauxAssistantMessage("answer B"),
+		]);
+		const dispositions: string[] = [];
+
+		const runA = harness.session.prompt("prompt A");
+		await vi.waitFor(() => expect(harness.faux.state.callCount).toBe(1));
+		await harness.session.prompt("prompt B", {
+			streamingBehavior: "followUp",
+			preflightResult: (disposition) => dispositions.push(disposition),
+		});
+		await runA;
+
+		expect(harness.eventsOfType("agent_end")).toHaveLength(2);
+		expect(dispositions).toEqual(["started"]);
+		expect(harness.faux.state.callCount).toBe(2);
+		expect(getAssistantTexts(harness).at(-1)).toBe("answer B");
+	});
+
 	// review-round5 R2: an RPC client that saw agent_end and sent abort before agent_settled cancelled prompt B, which
 	// an input handler still held, because the abort came after the run was marked inactive.
 	it("keeps a prompt in its checks when an abort comes after agent_end and before agent_settled", async () => {
