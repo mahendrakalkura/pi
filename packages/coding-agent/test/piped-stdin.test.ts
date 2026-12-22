@@ -1,10 +1,14 @@
 import { PassThrough } from "node:stream";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { formatStdinIgnoredNotice, getStdinFirstDataTimeoutMs, readPipedStdin } from "../src/utils/piped-stdin.ts";
 
 // upstream #10415: `pi -p "prompt"` waited for the end of piped stdin, so a parent that kept the pipe open without
 // writing blocked the run forever.
 describe("readPipedStdin", () => {
+	afterEach(() => {
+		vi.useRealTimers();
+	});
+
 	it("does not wait for an open pipe that sends nothing when a prompt was given", async () => {
 		const stdin = new PassThrough();
 		const startedAt = Date.now();
@@ -65,10 +69,37 @@ describe("readPipedStdin", () => {
 		expect(await readPipedStdin(stdin, 50)).toBeUndefined();
 	});
 
+	// `gh pr diff 123 | pi -p "review"` and similar producers can take several seconds to send their first byte.
+	it("reads a producer that sends its first data after several seconds under the default wait", async () => {
+		vi.useFakeTimers();
+		const stdin = new PassThrough();
+		let notices = 0;
+		const reading = readPipedStdin(stdin, getStdinFirstDataTimeoutMs({}), () => notices++);
+		await vi.advanceTimersByTimeAsync(10_000);
+		stdin.end("slow input");
+		await vi.runAllTimersAsync();
+		expect(await reading).toBe("slow input");
+		expect(notices).toBe(0);
+	});
+
+	it("still stops waiting after an explicitly set PI_STDIN_TIMEOUT_MS", async () => {
+		vi.useFakeTimers();
+		const stdin = new PassThrough();
+		let notices = 0;
+		const reading = readPipedStdin(
+			stdin,
+			getStdinFirstDataTimeoutMs({ PI_STDIN_TIMEOUT_MS: "2000" }),
+			() => notices++,
+		);
+		await vi.advanceTimersByTimeAsync(2_000);
+		expect(await reading).toBeUndefined();
+		expect(notices).toBe(1);
+	});
+
 	it("takes the timeout from PI_STDIN_TIMEOUT_MS", () => {
-		expect(getStdinFirstDataTimeoutMs({})).toBe(2_000);
+		expect(getStdinFirstDataTimeoutMs({})).toBe(30_000);
 		expect(getStdinFirstDataTimeoutMs({ PI_STDIN_TIMEOUT_MS: "0" })).toBe(0);
 		expect(getStdinFirstDataTimeoutMs({ PI_STDIN_TIMEOUT_MS: "500" })).toBe(500);
-		expect(getStdinFirstDataTimeoutMs({ PI_STDIN_TIMEOUT_MS: "soon" })).toBe(2_000);
+		expect(getStdinFirstDataTimeoutMs({ PI_STDIN_TIMEOUT_MS: "soon" })).toBe(30_000);
 	});
 });

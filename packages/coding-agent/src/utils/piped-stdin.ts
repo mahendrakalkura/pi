@@ -3,7 +3,7 @@
  */
 
 /** Default for `PI_STDIN_TIMEOUT_MS`: how long a prompt argument waits for piped stdin to send its first data. */
-const DEFAULT_STDIN_TIMEOUT_MS = 2_000;
+const DEFAULT_STDIN_TIMEOUT_MS = 30_000;
 
 /**
  * How long to wait for the first data on piped stdin when the command line already has a prompt, from
