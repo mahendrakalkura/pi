@@ -2496,7 +2496,8 @@ export class AgentSession {
 			this._promptPreflightCount--;
 		}
 		// An abort made while no run was active and the prompt was checked (input handlers, credential check) found no
-		// run to abort, so it cancels the prompt (RPC abort, the interactive Esc). An abort of a run in progress does not.
+		// run to abort, so it cancels the prompt: an RPC or SDK abort, or an extension's ctx.abort() while idle. An abort
+		// of a run in progress or settling does not, so the interactive Esc, which aborts only while streaming, never does.
 		if (this._abortCount !== abortsBefore) {
 			preflightResult?.("handled");
 			return;
