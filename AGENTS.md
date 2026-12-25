@@ -271,7 +271,8 @@ env -i PATH="$PATH" HOME="$HOME" mise exec node@24 -- bash ./test.sh
 # and continued. The 2026-12-11 sync reproduced all seven in a clean `origin/main` worktree on Node 24.24.0.
 # Since upstream 3e4531419 `npm test` runs every package's suite in one vitest run, and its `durable-evicting` project
 # runs durable's suite again with `PI_DURABLE_DOCUMENT_RETENTION_MS=0`, so the two durable tests fail twice and the run
-# reports nine failed tests in eight files (2026-12-12 sync).
+# reports nine failed tests in eight files (2026-12-12 sync). The 2026-12-26 sync reproduced the same nine failures in a clean
+# `origin/main` worktree at `746c6e14f4` on Node 24.24.0.
 # pi-env's `test/kept-terminal.test.ts` "drops a terminal whose holder was killed" fails now and then with `kill ESRCH`
 # at `process.kill(terminal.pid, "SIGKILL")`: the orphaned `sleep` exits between the test's `alive()` check and the
 # kill. On the laptop on 2026-12-11 it failed in 2 of 40 runs of a clean `origin/main` worktree and 1 of 40 on
@@ -283,7 +284,9 @@ env -i PATH="$PATH" HOME="$HOME" mise exec node@24 -- bash ./test.sh
 # (TypeError reading `inputLimits` of the same missing model), which the clean worktree failed too. The generated data
 # lists only the regional IDs (`us.`, `eu.`, `global.`), so the user chose on 2026-12-22 to fix it in the fork:
 # `fix(ai): check the Bedrock image limit on a listed Haiku 4.5 ID` points the test at
-# `global.anthropic.claude-haiku-4-5-20251001-v1:0`. Drop that commit once upstream changes the test.
+# `global.anthropic.claude-haiku-4-5-20251001-v1:0`. The 2026-12-26 sync dropped that commit and its format follow-up
+# `style(ai): format the Bedrock image limit test`, because upstream `d03c89a0bb` now tests image limits across every
+# Bedrock model and `tsc --noEmit` passes without them.
 
 # 4. Extension packages, then the binary with the dotfiles extensions compiled in.
 (cd packages/coding-agent/bundle && mise exec node@24 -- npm install --no-audit --no-fund)
