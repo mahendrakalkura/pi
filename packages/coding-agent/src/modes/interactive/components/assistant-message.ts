@@ -5,6 +5,8 @@ import {
 	Markdown,
 	type MarkdownTheme,
 	MouseRegion,
+	markReportsChanges,
+	reportRenderChange,
 	Spacer,
 	Text,
 } from "@earendil-works/pi-tui";
@@ -25,6 +27,16 @@ interface MarkdownSlot {
 	markdown: Markdown;
 }
 
+/** Whether `text` contains one of `names` (lowercase), ignoring case. */
+export function mentionsAny(text: string, names: ReadonlySet<string>): boolean {
+	if (names.size === 0 || text === "") return false;
+	const lower = text.toLowerCase();
+	for (const name of names) {
+		if (lower.includes(name)) return true;
+	}
+	return false;
+}
+
 /**
  * Component that renders a complete assistant message
  */
@@ -40,8 +52,10 @@ export class AssistantMessageComponent extends Container {
 	private isStreaming = false;
 	private messageId?: string;
 	private timestamp?: string;
+	private contentIsStale = false;
 	private thinkingVisibilityOverrides = new Map<number, boolean>();
 	private markdownSlots: MarkdownSlot[] = [];
+	private zoneLines?: { source: readonly string[]; lines: string[] };
 
 	constructor(
 		message?: AssistantMessage,
@@ -79,6 +93,19 @@ export class AssistantMessageComponent extends Container {
 		}
 	}
 
+	/**
+	 * Whether this message may show code highlighted in one of `languages` (lowercase names): whether its text names one
+	 * of them anywhere, which every code block in that language does. Markdown transformers (extensions) may add any.
+	 */
+	mayHighlight(languages: ReadonlySet<string>): boolean {
+		if (this.markdownTransformers.length > 0) return true;
+		const content = this.lastMessage?.content ?? [];
+		return content.some((block) => {
+			const text = block.type === "text" ? block.text : block.type === "thinking" ? block.thinking : "";
+			return mentionsAny(text, languages);
+		});
+	}
+
 	setHideThinkingBlock(hide: boolean): void {
 		this.hideThinkingBlock = hide;
 		this.thinkingVisibilityOverrides.clear();
@@ -88,6 +115,8 @@ export class AssistantMessageComponent extends Container {
 	}
 
 	setHiddenThinkingLabel(label: string): void {
+		// (Every session invalidation and exit sets the label again for every resident message: unchanged, nothing to rebuild.)
+		if (label === this.hiddenThinkingLabel) return;
 		this.hiddenThinkingLabel = label;
 		if (this.lastMessage) {
 			this.updateContent(this.lastMessage);
@@ -103,21 +132,39 @@ export class AssistantMessageComponent extends Container {
 		}
 	}
 
-	override render(width: number): string[] {
+	override render(width: number): readonly string[] {
+		if (this.contentIsStale && this.lastMessage) this.buildContent(this.lastMessage);
 		const lines = super.render(width);
 		if (this.hasToolCalls || lines.length === 0) {
 			return lines;
 		}
 
-		lines[0] = OSC133_ZONE_START + lines[0];
-		lines[lines.length - 1] = OSC133_ZONE_END + OSC133_ZONE_FINAL + lines[lines.length - 1];
-		return lines;
+		// Container output is shared across frames; copy it once per change instead of mutating it.
+		if (this.zoneLines?.source !== lines) {
+			const zoned = [...lines];
+			zoned[0] = OSC133_ZONE_START + zoned[0];
+			zoned[zoned.length - 1] = OSC133_ZONE_END + OSC133_ZONE_FINAL + zoned[zoned.length - 1];
+			this.zoneLines = { source: lines, lines: zoned };
+		}
+		return this.zoneLines.lines;
 	}
 
 	updateContent(message: AssistantMessage, isStreaming = this.isStreaming): void {
 		this.lastMessage = message;
 		this.isStreaming = isStreaming;
+		reportRenderChange(this);
+		// While a reply streams, every delta of it comes here, and the screen is drawn a few dozen times a second at most: the
+		// components are made when it is (render()), from the latest message, not for each delta (and its text trimmed, a
+		// copy of all of it so far, each time).
+		if (isStreaming) {
+			this.contentIsStale = true;
+			return;
+		}
+		this.buildContent(message);
+	}
 
+	private buildContent(message: AssistantMessage): void {
+		this.contentIsStale = false;
 		// Clear content container
 		this.contentContainer.clear();
 		const previousSlots = this.markdownSlots;
@@ -163,6 +210,7 @@ export class AssistantMessageComponent extends Container {
 									this.messageId,
 									this.timestamp,
 								),
+								complete: !this.isStreaming,
 							}),
 					),
 				);
@@ -214,6 +262,7 @@ export class AssistantMessageComponent extends Container {
 											this.messageId,
 											this.timestamp,
 										),
+										complete: !this.isStreaming,
 									},
 								),
 						);
@@ -257,3 +306,5 @@ export class AssistantMessageComponent extends Container {
 		}
 	}
 }
+
+markReportsChanges(AssistantMessageComponent);

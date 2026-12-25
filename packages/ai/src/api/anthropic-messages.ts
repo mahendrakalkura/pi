@@ -1,6 +1,7 @@
 import Anthropic, { type ClientOptions } from "@anthropic-ai/sdk";
 import type {
 	BetaInputTransformation,
+	BetaIterationsUsage,
 	BetaStopReason,
 	BetaTool,
 	BetaCacheControlEphemeral as CacheControlEphemeral,
@@ -18,6 +19,7 @@ import {
 	ANTHROPIC_WORKSPACE_ID_ENV,
 } from "../env-api-keys.ts";
 import { calculateCost } from "../models.ts";
+import { registerSessionResourceCleanup } from "../session-resources.ts";
 import type {
 	Api,
 	AssistantMessage,
@@ -27,6 +29,7 @@ import type {
 	Model,
 	ProviderEnv,
 	ProviderHeaders,
+	ProviderStreams,
 	SimpleStreamOptions,
 	StopReason,
 	StreamFunction,
@@ -35,8 +38,11 @@ import type {
 	Tool,
 	ToolResultMessage,
 } from "../types.ts";
+import { combineAbortSignals } from "../utils/abort-signals.ts";
 import { appendAssistantMessageDiagnostic } from "../utils/diagnostics.ts";
+import { withCauseDetail } from "../utils/error-body.ts";
 import { AssistantMessageEventStream } from "../utils/event-stream.ts";
+import { shortHash } from "../utils/hash.ts";
 import { headersToRecord } from "../utils/headers.ts";
 import { type ClientIdentity, getIdentityHeaders } from "../utils/identity.ts";
 import { parseJsonWithRepair } from "../utils/json-parse.ts";
@@ -47,7 +53,9 @@ import {
 } from "../utils/openrouter-cost.ts";
 import { getProviderEnvValue } from "../utils/provider-env.ts";
 import { retryProviderRequest } from "../utils/provider-retry.ts";
+import { cacheRequestBody } from "../utils/request-body.ts";
 import { sanitizeSurrogates } from "../utils/sanitize-unicode.ts";
+import { type ServerSentEvent, SseDecoder } from "../utils/sse.ts";
 import { ToolCallArgumentsStream } from "../utils/streaming-json.ts";
 import { getSystemMessageText, renderSystemMessageUpdate } from "../utils/text.ts";
 import {
@@ -59,13 +67,17 @@ import {
 
 import {
 	getJsonSchemaToolParameters,
-	isStrictToolLimitErrorMessage,
 	prefersJsonSchemaStrictSampling,
 	resolveJsonSchemaStrictSampling,
 	type UnsupportedStrictSchemaKeywordCheck,
 } from "./constrained-sampling.ts";
 import { buildCopilotDynamicHeaders, hasCopilotVisionInput } from "./github-copilot-headers.ts";
 import { adjustMaxTokensForThinking, buildBaseOptions, clampMaxTokensToContext } from "./simple-options.ts";
+import {
+	haveStrictToolsBeenRejected,
+	markStrictToolsRejected,
+	strictToolRejectionReason,
+} from "./strict-tool-rejections.ts";
 import { splitErrorToolResultImages, transformMessages } from "./transform-messages.ts";
 
 /**
@@ -99,7 +111,7 @@ function getCacheControl(
 }
 
 // Stealth mode: Mimic Claude Code's tool naming exactly
-const claudeCodeVersion = "2.1.280";
+const claudeCodeVersion = "2.1.322";
 
 // Claude Code 2.x tool names (canonical casing)
 // Source: https://cchistory.mariozechner.at/data/prompts-2.1.11.md
@@ -203,6 +215,7 @@ const SERVER_SIDE_FALLBACK_BETA = "server-side-fallback-2026-07-01";
 const MID_CONVERSATION_OUTPUT_CONFIG_BETA = "mid-conversation-output-config-2026-07-01";
 const THINKING_BINDING_CONTROLS_BETA = "thinking-binding-controls-2026-08-01";
 const INLINE_TOOLS_BETA = "inline-tools-2026-09-15";
+const MESSAGE_THREADS_BETA = "message-threads-2026-08-12";
 
 /**
  * Stable deferred tool declared whenever native tool changes are in use. Anthropic adds
@@ -235,7 +248,230 @@ function getAnthropicCompat(model: Model<"anthropic-messages">) {
 		supportsStrictTools: model.compat?.supportsStrictTools ?? false,
 		supportsMidConvoSystemMessages: model.compat?.supportsMidConvoSystemMessages ?? false,
 		supportsMidConvoToolChanges: model.compat?.supportsMidConvoToolChanges ?? false,
+		// Gateways that drop unknown request fields would silently turn a `continue` into a request
+		// without the earlier conversation, so the default is limited to Anthropic's own endpoint.
+		// Widen or remove this restriction once proxies generally forward the `thread` field.
+		supportsMessageThreads: model.compat?.supportsMessageThreads ?? model.baseUrl.includes("api.anthropic.com"),
 	};
+}
+
+/**
+ * Message threads: the server keeps the conversation of a thread, so a request can continue
+ * from the previous reply and send only the new messages. pi still builds the full request;
+ * `prepareThreadRequest()` compares it with the previous request of the session and sends
+ * only the new part when nothing earlier changed.
+ */
+type ThreadParam = { type: "create" } | { type: "continue"; previous_message_id: string };
+
+/** The pinned SDK types do not include the `thread` request field yet. */
+type ThreadedParams = MessageCreateParamsStreaming & { thread?: ThreadParam };
+
+interface ThreadEntry {
+	/** Number of messages in the last full request as sent plus the converted reply. */
+	prefixCount: number;
+	/** `hashThreadPrefix()` of the request's settings and those messages. */
+	prefixHash: string;
+	/** Id of the reply to continue from. */
+	replyId: string;
+}
+
+/** Per session: where the next request can continue, or "off" after the endpoint rejected threads. */
+const threadState = new Map<string, ThreadEntry | "off">();
+const MAX_THREAD_STATE_ENTRIES = 10_000;
+
+/** Rejections of a `continue` that a new thread fixes: expired, raced, or a fixed setting changed. */
+const NEW_THREAD_ERRORS: ReadonlySet<string> = new Set([
+	"thread_not_found",
+	"thread_already_continued",
+	"thread_continue_in_flight",
+	"thread_fingerprint_mismatch",
+]);
+
+/**
+ * Sets a session's thread state, keeping at most `MAX_THREAD_STATE_ENTRIES` sessions.
+ *
+ * State is normally freed by `cleanupSessionResources(sessionId)` when a session ends, as pi's
+ * coding agent does. The cap bounds memory for library users that never call it, for example a
+ * server passing a new `sessionId` per conversation. Dropping the least recently updated session
+ * is cheap: its thread has most likely expired on the server already (after a few minutes idle),
+ * and otherwise its next request just starts a new thread.
+ */
+function setThreadState(sessionId: string, value: ThreadEntry | "off"): void {
+	// Re-insert so Map order stays oldest-first for the cap.
+	threadState.delete(sessionId);
+	threadState.set(sessionId, value);
+	if (threadState.size > MAX_THREAD_STATE_ENTRIES) {
+		const oldest = threadState.keys().next().value;
+		if (oldest !== undefined) threadState.delete(oldest);
+	}
+}
+
+registerSessionResourceCleanup((sessionId) => {
+	if (sessionId) threadState.delete(sessionId);
+	else threadState.clear();
+});
+
+/**
+ * Hash of everything a `continue` builds on: the settings that must stay the same within a thread
+ * and the messages the server already holds.
+ *
+ * - Settings, as sent: the endpoint (a thread exists on one endpoint only), and the fixed request
+ *   fields. A `continue` omits `system` and `tools` and the server keeps the thread's own, so only
+ *   this check can notice a change to them, including their cache markers. The server rejects
+ *   changes to the other fields with `thread_fingerprint_mismatch`; checking them here saves that
+ *   rejected request. A fixed field missing here costs only that rejection, which also starts a
+ *   new thread.
+ * - Messages, normalized so messages that mean the same to the API hash the same.
+ */
+function hashThreadPrefix(
+	model: Model<"anthropic-messages">,
+	params: MessageCreateParamsStreaming,
+	messages: readonly unknown[],
+): string {
+	const { system, tools, thinking, output_config, tool_choice, betas, fallbacks } = params;
+	const settings = JSON.stringify([
+		model.provider,
+		model.baseUrl,
+		params.model,
+		system,
+		tools,
+		thinking,
+		output_config,
+		tool_choice,
+		betas,
+		fallbacks,
+	]);
+	const conversation = JSON.stringify(messages, (key, value: unknown) => {
+		// Cache markers don't change what a message means, but they move: pi puts one on the newest
+		// message, so the message that had it in the last request has none in this one. Extensions
+		// may add markers anywhere too.
+		if (key === "cache_control") return undefined;
+		// To attach that marker, the newest user message's string content is sent as one text block;
+		// the next request sends the same message as a string: "hi" vs [{ type: "text", text: "hi" }].
+		if (key === "content" && typeof value === "string") return [{ type: "text", text: value }];
+		return value;
+	});
+	return shortHash(settings + conversation);
+}
+
+interface PreparedThreadRequest {
+	sessionId: string;
+	body: ThreadedParams;
+}
+
+function createThreadRequest(sessionId: string, params: MessageCreateParamsStreaming): PreparedThreadRequest {
+	return { sessionId, body: { ...params, thread: { type: "create" } } };
+}
+
+function prepareThreadRequest(
+	model: Model<"anthropic-messages">,
+	sessionId: string,
+	params: MessageCreateParamsStreaming,
+): PreparedThreadRequest | undefined {
+	const state = threadState.get(sessionId);
+	if (state === "off") return undefined;
+	if (
+		state !== undefined &&
+		params.messages.length > state.prefixCount &&
+		hashThreadPrefix(model, params, params.messages.slice(0, state.prefixCount)) === state.prefixHash
+	) {
+		// Each reply can be continued once; deleting also keeps a concurrent request from trying.
+		threadState.delete(sessionId);
+		const { system: _system, tools: _tools, ...rest } = params;
+		return {
+			body: {
+				...rest,
+				messages: params.messages.slice(state.prefixCount),
+				thread: { type: "continue", previous_message_id: state.replyId },
+			},
+			sessionId,
+		};
+	}
+	return createThreadRequest(sessionId, params);
+}
+
+/** The `error_code` Anthropic puts in `error.details` of thread rejections. */
+function getThreadErrorCode(error: InstanceType<typeof Anthropic.APIError>): string | undefined {
+	const body = error.error as { error?: { details?: { error_code?: unknown } } } | undefined;
+	const code = body?.error?.details?.error_code;
+	return typeof code === "string" ? code : undefined;
+}
+
+/**
+ * Sends a thread request. A rejection about the thread (never a started stream) is resent once in
+ * full: as a new thread when the old one can't be continued, or without `thread` when the endpoint
+ * can't use threads, which also turns threads off for the session. Other errors are passed on.
+ * Returns the response and the thread request that produced it, if any.
+ */
+async function sendThreadRequest(
+	thread: PreparedThreadRequest,
+	params: MessageCreateParamsStreaming,
+	send: (body: ThreadedParams) => Promise<Response>,
+	output: AssistantMessage,
+	signal: AbortSignal | undefined,
+): Promise<{ response: Response; thread: PreparedThreadRequest | undefined }> {
+	try {
+		return { response: await send(thread.body), thread };
+	} catch (error) {
+		if (signal?.aborted || !(error instanceof Anthropic.APIError)) throw error;
+		const errorCode = getThreadErrorCode(error);
+		const startNewThread = errorCode !== undefined && NEW_THREAD_ERRORS.has(errorCode);
+		// The endpoint can't use threads: it can't thread this request, or it doesn't know the
+		// `thread` field and rejects it without a code ("thread: Extra inputs are not permitted"),
+		// e.g. with an `anthropic-beta` header that lacks the threads beta.
+		const threadsUnsupported =
+			errorCode === "thread_unsupported_request" ||
+			(errorCode === undefined && error.status === 400 && error.message.includes("thread"));
+		// Any other error (prompt too long, unknown model, strict tool limits, ...) is not about the
+		// thread, and resending would only fail again.
+		if (!startNewThread && !threadsUnsupported) throw error;
+		// Recorded before the resend, so a failed resend keeps it.
+		appendAssistantMessageDiagnostic(output, {
+			type: "anthropic_thread_fallback",
+			timestamp: Date.now(),
+			error: { message: error.message },
+			details: { reason: errorCode ?? String(error.status) },
+		});
+		if (startNewThread) {
+			const created = createThreadRequest(thread.sessionId, params);
+			return { response: await send(created.body), thread: created };
+		}
+		// With the threads beta, a request without `thread` is a normal request.
+		const response = await send(params);
+		setThreadState(thread.sessionId, "off");
+		return { response, thread: undefined };
+	}
+}
+
+/**
+ * Records where the session's next request can continue: after `output`, the clean reply to the
+ * thread request `thread`, whose full request was `params`.
+ */
+function recordThreadReply(
+	model: Model<"anthropic-messages">,
+	thread: PreparedThreadRequest,
+	params: MessageCreateParamsStreaming,
+	output: AssistantMessage,
+	claudeCodeToolNames: boolean,
+	allowEmptySignature: boolean,
+): void {
+	// `responseModel` is set only when a fallback model answered; the server does not store those
+	// replies, so they cannot be continued.
+	if (output.responseId === undefined || output.responseModel !== undefined) return;
+	// Convert the reply like the next request will, keeping only the assistant message
+	// (transformMessages adds placeholder results for trailing tool calls).
+	const reply = convertMessages(
+		transformMessages([output], model, normalizeToolCallId),
+		claudeCodeToolNames,
+		undefined,
+		allowEmptySignature,
+	).messages.filter((message) => message.role === "assistant");
+	const prefix = [...params.messages, ...reply];
+	setThreadState(thread.sessionId, {
+		prefixCount: prefix.length,
+		prefixHash: hashThreadPrefix(model, params, prefix),
+		replyId: output.responseId,
+	});
 }
 
 export interface AnthropicOptions extends StreamOptions {
@@ -298,7 +534,16 @@ export interface AnthropicOptions extends StreamOptions {
 	 * `AnthropicVertex` that shares the same messaging API.
 	 */
 	client?: Anthropic;
+	/**
+	 * With an OAuth token (Claude Pro/Max), send tools under Claude Code's names (`bash` as `Bash`, `read` as
+	 * `Read`, ...), so the model sees those names. Tool calls in the reply are mapped back to the request's tool names.
+	 * Default: true.
+	 */
+	claudeCodeToolNames?: boolean;
 }
+
+/** Settings applied to every request of `anthropicMessagesStreams()`; a request's own options win. */
+export type AnthropicMessagesSettings = Pick<AnthropicOptions, "claudeCodeToolNames">;
 
 function mergeHeaders(...headerSources: (ProviderHeaders | undefined)[]): ProviderHeaders {
 	const merged: ProviderHeaders = {};
@@ -382,18 +627,6 @@ function getAnthropicFederation(
  */
 let federationClient: { key: string; fetch: typeof globalThis.fetch | undefined; client: Anthropic } | undefined;
 
-interface ServerSentEvent {
-	event: string | null;
-	data: string;
-	raw: string[];
-}
-
-interface SseDecoderState {
-	event: string | null;
-	data: string[];
-	raw: string[];
-}
-
 const ANTHROPIC_MESSAGE_EVENTS: ReadonlySet<string> = new Set([
 	"message_start",
 	"message_delta",
@@ -403,85 +636,13 @@ const ANTHROPIC_MESSAGE_EVENTS: ReadonlySet<string> = new Set([
 	"content_block_stop",
 ]);
 
-function flushSseEvent(state: SseDecoderState): ServerSentEvent | null {
-	if (!state.event && state.data.length === 0) {
-		return null;
-	}
-
-	const event: ServerSentEvent = {
-		event: state.event,
-		data: state.data.join("\n"),
-		raw: [...state.raw],
-	};
-	state.event = null;
-	state.data = [];
-	state.raw = [];
-	return event;
-}
-
-function decodeSseLine(line: string, state: SseDecoderState): ServerSentEvent | null {
-	if (line === "") {
-		return flushSseEvent(state);
-	}
-
-	state.raw.push(line);
-	if (line.startsWith(":")) {
-		return null;
-	}
-
-	const delimiterIndex = line.indexOf(":");
-	const fieldName = delimiterIndex === -1 ? line : line.slice(0, delimiterIndex);
-	let value = delimiterIndex === -1 ? "" : line.slice(delimiterIndex + 1);
-	if (value.startsWith(" ")) {
-		value = value.slice(1);
-	}
-
-	if (fieldName === "event") {
-		state.event = value;
-	} else if (fieldName === "data") {
-		state.data.push(value);
-	}
-
-	return null;
-}
-
-function nextLineBreakIndex(text: string): number {
-	const carriageReturnIndex = text.indexOf("\r");
-	const newlineIndex = text.indexOf("\n");
-	if (carriageReturnIndex === -1) {
-		return newlineIndex;
-	}
-	if (newlineIndex === -1) {
-		return carriageReturnIndex;
-	}
-	return Math.min(carriageReturnIndex, newlineIndex);
-}
-
-function consumeLine(text: string): { line: string; rest: string } | null {
-	const lineBreakIndex = nextLineBreakIndex(text);
-	if (lineBreakIndex === -1) {
-		return null;
-	}
-
-	let nextIndex = lineBreakIndex + 1;
-	if (text[lineBreakIndex] === "\r" && text[nextIndex] === "\n") {
-		nextIndex += 1;
-	}
-
-	return {
-		line: text.slice(0, lineBreakIndex),
-		rest: text.slice(nextIndex),
-	};
-}
-
 async function* iterateSseMessages(
 	body: ReadableStream<Uint8Array>,
 	signal?: AbortSignal,
 ): AsyncGenerator<ServerSentEvent> {
 	const reader = body.getReader();
-	const decoder = new TextDecoder();
-	const state: SseDecoderState = { event: null, data: [], raw: [] };
-	let buffer = "";
+	const sse = new SseDecoder();
+	let finished = false;
 
 	try {
 		while (true) {
@@ -491,46 +652,65 @@ async function* iterateSseMessages(
 
 			const { value, done } = await reader.read();
 			if (done) {
+				finished = true;
 				break;
 			}
 
-			buffer += decoder.decode(value, { stream: true });
-			let consumed = consumeLine(buffer);
-			while (consumed) {
-				buffer = consumed.rest;
-				const event = decodeSseLine(consumed.line, state);
-				if (event) {
-					yield event;
-				}
-				consumed = consumeLine(buffer);
-			}
+			yield* sse.push(value);
 		}
 
-		buffer += decoder.decode();
-		let consumed = consumeLine(buffer);
-		while (consumed) {
-			buffer = consumed.rest;
-			const event = decodeSseLine(consumed.line, state);
-			if (event) {
-				yield event;
-			}
-			consumed = consumeLine(buffer);
-		}
-
-		if (buffer.length > 0) {
-			const event = decodeSseLine(buffer, state);
-			if (event) {
-				yield event;
-			}
-		}
-
-		const trailingEvent = flushSseEvent(state);
-		if (trailingEvent) {
-			yield trailingEvent;
-		}
+		yield* sse.end();
 	} finally {
+		// Stopped before the end (an error event, or the consumer stopped): cancel the body, which closes the connection
+		// instead of leaving the response open.
+		if (!finished) void reader.cancel().catch(() => {});
 		reader.releaseLock();
 	}
+}
+
+// api.anthropic.com finishes the prompt before it sends the response headers, so message_start follows them at once.
+const ANTHROPIC_FIRST_EVENT_TIMEOUT_MS = 60_000;
+
+/**
+ * Fails a request whose response sends no message event within a deadline after its headers. Subscription requests
+ * can get a 200 followed only by `ping` events, for minutes (#10019). Pings are bytes, so the HTTP idle timeout never
+ * fires, and the turn hangs without a retry. The deadline is the request timeout (the HTTP idle timeout by default),
+ * at most 60 s on api.anthropic.com. Only the time before the first message event counts: later gaps, such as
+ * thinking that is not streamed, stay with the HTTP idle timeout.
+ */
+function firstEventWatchdog(model: Model<"anthropic-messages">, timeoutMs: number | undefined) {
+	const configured = timeoutMs !== undefined && timeoutMs > 0 ? timeoutMs : undefined;
+	const deadlineMs = model.baseUrl.includes("api.anthropic.com")
+		? Math.min(configured ?? ANTHROPIC_FIRST_EVENT_TIMEOUT_MS, ANTHROPIC_FIRST_EVENT_TIMEOUT_MS)
+		: configured;
+	const controller = deadlineMs === undefined ? undefined : new AbortController();
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	let timedOut = false;
+	return {
+		/** Aborts the request when the watchdog fires; undefined when there is no deadline. */
+		signal: controller?.signal,
+		/** Starts the deadline once the response headers arrived. */
+		start(): void {
+			if (!controller || deadlineMs === undefined) return;
+			timer = setTimeout(() => {
+				timedOut = true;
+				controller.abort();
+			}, deadlineMs);
+		},
+		/** Ends the watch: a message event arrived, or the request finished. */
+		stop(): void {
+			clearTimeout(timer);
+			timer = undefined;
+		},
+		/** The error to report instead of the abort it caused, once the watchdog fired. */
+		error(): Error | undefined {
+			return timedOut
+				? new Error(
+						`Anthropic sent no message events for ${(deadlineMs ?? 0) / 1000} s after the response headers (timed out)`,
+					)
+				: undefined;
+		},
+	};
 }
 
 async function* iterateAnthropicEvents(
@@ -574,13 +754,20 @@ async function* iterateAnthropicEvents(
 	}
 }
 
+// Stop reason of Claude 5.6 and later when its output cannot match a strict tool schema or output format. The reply
+// holds only thinking, text before the failure, or nothing; Anthropic advises discarding it and sending the request
+// again.
+// https://platform.claude.com/docs/en/build-with-claude/structured-outputs/output-that-never-matches
+const SCHEMA_ENFORCEMENT_FAILED = "schema_enforcement_failed";
+
 export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 	model: Model<"anthropic-messages">,
 	context: TranscriptContext,
 	options?: AnthropicOptions,
 ): AssistantMessageEventStream => {
 	const stream = new AssistantMessageEventStream();
-	const normalizedContext = resolveTranscript(context, getAnthropicCompat(model).supportsMidConvoSystemMessages);
+	const compat = getAnthropicCompat(model);
+	const normalizedContext = resolveTranscript(context, compat.supportsMidConvoSystemMessages);
 	const currentTools = getCurrentTools(normalizedContext.messages);
 
 	(async () => {
@@ -602,11 +789,19 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 			timestamp: Date.now(),
 		};
 
+		const firstEvent = firstEventWatchdog(model, options?.timeoutMs);
+		let releaseRequestSignal: (() => void) | undefined;
 		try {
 			let client: Anthropic;
 			let isOAuth: boolean;
 			let usageModel = model;
 			let inputTransformations: BetaInputTransformation[] | undefined;
+			const cacheRetention = resolveCacheRetention(options?.cacheRetention, options?.env);
+			const cacheSessionId = cacheRetention === "none" ? undefined : options?.sessionId;
+			// Session whose requests may use threads; undefined when threads don't apply. Sessions where
+			// the endpoint rejected threads ("off") still send the threads beta, which the resend that
+			// turned them off was accepted with; `prepareThreadRequest()` just sends no `thread`.
+			const threadSessionId = compat.supportsMessageThreads ? cacheSessionId : undefined;
 
 			if (options?.client) {
 				client = options.client;
@@ -625,9 +820,6 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 					});
 				}
 
-				const cacheRetention = resolveCacheRetention(options?.cacheRetention, options?.env);
-				const cacheSessionId = cacheRetention === "none" ? undefined : options?.sessionId;
-
 				const created = createClient(
 					model,
 					apiKey,
@@ -641,31 +833,52 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 				client = created.client;
 				isOAuth = created.isOAuthToken;
 			}
+			const claudeCodeToolNames = isOAuth && options?.claudeCodeToolNames !== false;
+			const requestSignal = combineAbortSignals([options?.signal, firstEvent.signal]);
+			releaseRequestSignal = requestSignal.cleanup;
 			const requestOptions = {
-				...(options?.signal ? { signal: options.signal } : {}),
+				...(requestSignal.signal ? { signal: requestSignal.signal } : {}),
 				...(options?.timeoutMs !== undefined ? { timeout: options.timeoutMs } : {}),
 				maxRetries: 0,
 			};
-			let disablePreferredStrictTools = false;
+			const send = (body: ThreadedParams) =>
+				retryProviderRequest(() => client.beta.messages.create(body, requestOptions).asResponse(), {
+					maxRetries: options?.maxRetries,
+					maxRetryDelayMs: options?.maxRetryDelayMs,
+					signal: options?.signal,
+					onErrorResponse: (errorResponse) => options?.onResponse?.(errorResponse, model),
+				});
+			let disablePreferredStrictTools = haveStrictToolsBeenRejected(options?.sessionId);
+			let hasPreferredStrictTools = false;
 			let response: Response;
+			let params: MessageCreateParamsStreaming;
+			// The thread request that produced the response; undefined when no `thread` was sent.
+			let thread: PreparedThreadRequest | undefined;
 			for (;;) {
 				options?.signal?.throwIfAborted();
-				const built = buildParams(model, normalizedContext, isOAuth, options, disablePreferredStrictTools);
+				const built = buildParams(model, normalizedContext, isOAuth, options, {
+					disablePreferredStrictTools,
+					messageThreads: threadSessionId !== undefined,
+				});
 				if (built.providerThinkingLevel) output.providerThinkingLevel = built.providerThinkingLevel;
-				let params = built.params;
+				hasPreferredStrictTools = built.hasPreferredStrictTools;
+				params = built.params;
 				const nextParams = await options?.onPayload?.(params, model);
 				if (nextParams !== undefined) {
 					params = { ...(nextParams as MessageCreateParamsStreaming), stream: true };
 				}
+				// A client passed in by the caller is not wrapped.
+				cacheRequestBody(options?.client ? undefined : client, params.messages, "messages", options?.sessionId);
+				const prepared =
+					threadSessionId !== undefined && options?.disableContinuation !== true
+						? prepareThreadRequest(model, threadSessionId, params)
+						: undefined;
 				try {
-					response = await retryProviderRequest(
-						() => client.beta.messages.create(params, requestOptions).asResponse(),
-						{
-							maxRetries: options?.maxRetries,
-							maxRetryDelayMs: options?.maxRetryDelayMs,
-							signal: options?.signal,
-						},
-					);
+					const sent = prepared
+						? await sendThreadRequest(prepared, params, send, output, options?.signal)
+						: { response: await send(params), thread: undefined };
+					response = sent.response;
+					thread = sent.thread;
 					break;
 				} catch (error) {
 					// Only downgrade a rejected request, never an already-started stream.
@@ -675,17 +888,19 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 						!built.hasPreferredStrictTools ||
 						!(error instanceof Anthropic.APIError) ||
 						error.status !== 400 ||
-						error.type !== "invalid_request_error" ||
-						!isStrictToolLimitErrorMessage(error.message)
+						error.type !== "invalid_request_error"
 					) {
 						throw error;
 					}
+					const reason = strictToolRejectionReason(error.message);
+					if (reason === undefined) throw error;
 					disablePreferredStrictTools = true;
+					markStrictToolsRejected(options?.sessionId);
 					appendAssistantMessageDiagnostic(output, {
 						type: "anthropic_strict_tools_fallback",
 						timestamp: Date.now(),
 						error: { message: error.message },
-						details: { reason: "strict_tool_limits_exceeded" },
+						details: { reason },
 					});
 				}
 			}
@@ -699,7 +914,9 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 				return open === undefined ? undefined : { ...open, block: output.content[open.contentIndex]! };
 			};
 
+			firstEvent.start();
 			for await (const event of iterateAnthropicEvents(response, options?.signal)) {
+				firstEvent.stop();
 				await options?.onProviderStreamEvent?.(event, model);
 				if (event.type === "message_start") {
 					output.responseId = event.message.id;
@@ -723,8 +940,9 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 					output.usage.cacheWrite1h = event.message.usage.cache_creation?.ephemeral_1h_input_tokens || 0;
 					// Anthropic doesn't provide total_tokens, compute from components
 					output.usage.totalTokens =
+						iterationContextTokens(event.message.usage.iterations) ??
 						output.usage.input + output.usage.output + output.usage.cacheRead + output.usage.cacheWrite;
-					calculateCost(usageModel, output.usage);
+					calculateCost(usageModel, output.usage, output.timestamp);
 				} else if (event.type === "content_block_start") {
 					if (event.content_block.type === "fallback") {
 						if (output.content.length > 0) {
@@ -757,7 +975,7 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 						output.content.push({
 							type: "toolCall",
 							id: event.content_block.id,
-							name: isOAuth
+							name: claudeCodeToolNames
 								? fromClaudeCodeName(event.content_block.name, currentTools)
 								: event.content_block.name,
 							arguments: (event.content_block.input as Record<string, any>) ?? {},
@@ -876,8 +1094,9 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 					}
 					// Anthropic doesn't provide total_tokens, compute from components
 					output.usage.totalTokens =
+						iterationContextTokens(event.usage?.iterations) ??
 						output.usage.input + output.usage.output + output.usage.cacheRead + output.usage.cacheWrite;
-					calculateCost(usageModel, output.usage);
+					calculateCost(usageModel, output.usage, output.timestamp);
 					if (isOpenRouterModel(model) && event.usage) {
 						// OpenRouter adds billing fields to streamed message_delta usage at runtime,
 						// although its OpenAPI schema and the Anthropic SDK do not type those fields.
@@ -896,8 +1115,21 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 			if (output.stopReason === "pending") {
 				throw new Error("Anthropic stream ended without a stop reason");
 			}
+			if (output.rawStopReason === SCHEMA_ENFORCEMENT_FAILED && hasPreferredStrictTools) {
+				// The reply is unusable and must be sent again (the error is retryable). Its preferred strict tools go
+				// non-strict from now on, so the next attempt cannot fail the same way.
+				markStrictToolsRejected(options?.sessionId);
+				appendAssistantMessageDiagnostic(output, {
+					type: "anthropic_strict_tools_fallback",
+					timestamp: Date.now(),
+					details: { reason: "schema_enforcement_failed" },
+				});
+			}
 			if (output.stopReason === "aborted" || output.stopReason === "error") {
 				throw new Error(output.errorMessage || "An unknown error occurred");
+			}
+			if (thread) {
+				recordThreadReply(model, thread, params, output, claudeCodeToolNames, compat.allowEmptySignature);
 			}
 			if (inputTransformations && inputTransformations.length > 0) {
 				appendAssistantMessageDiagnostic(output, {
@@ -915,11 +1147,15 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 
 			stream.push({ type: "done", reason: output.stopReason, message: output });
 			stream.end();
-		} catch (error) {
+		} catch (caught) {
+			const error = firstEvent.error() ?? caught;
 			output.stopReason = options?.signal?.aborted ? "aborted" : "error";
-			output.errorMessage = error instanceof Error ? error.message : JSON.stringify(error);
+			output.errorMessage = error instanceof Error ? withCauseDetail(error) : JSON.stringify(error);
 			stream.push({ type: "error", reason: output.stopReason, error: output });
 			stream.end();
+		} finally {
+			firstEvent.stop();
+			releaseRequestSignal?.();
 		}
 	})();
 
@@ -951,16 +1187,31 @@ function mapThinkingLevelToEffort(
 	}
 }
 
-export const streamSimple: StreamFunction<"anthropic-messages", SimpleStreamOptions> = (
+export const streamSimple: StreamFunction<"anthropic-messages", SimpleStreamOptions> = (model, context, options) =>
+	streamSimpleWith(model, context, {}, options);
+
+/** `stream` and `streamSimple` with `settings` applied to every request; a request's own options win. */
+export function anthropicMessagesStreams(settings: AnthropicMessagesSettings): ProviderStreams {
+	return {
+		stream: (model: Model<"anthropic-messages">, context: TranscriptContext, options?: AnthropicOptions) =>
+			stream(model, context, { ...settings, ...options }),
+		streamSimple: (model: Model<"anthropic-messages">, context: TranscriptContext, options?: SimpleStreamOptions) =>
+			streamSimpleWith(model, context, settings, options),
+	};
+}
+
+function streamSimpleWith(
 	model: Model<"anthropic-messages">,
 	context: TranscriptContext,
+	settings: AnthropicMessagesSettings,
 	options?: SimpleStreamOptions,
-): AssistantMessageEventStream => {
+): AssistantMessageEventStream {
 	if (!getAnthropicFederation(model, options?.apiKey, options?.headers, options?.env)) {
 		assertRequestAuth(model.provider, options?.apiKey, options?.headers);
 	}
 
 	const base = {
+		...settings,
 		...buildBaseOptions(model, context, options, options?.apiKey),
 		toolChoice: options?.toolChoice,
 	} satisfies AnthropicOptions;
@@ -999,7 +1250,28 @@ export const streamSimple: StreamFunction<"anthropic-messages", SimpleStreamOpti
 		thinkingEnabled: true,
 		thinkingBudgetTokens: Math.min(adjusted.thinkingBudget, Math.max(0, maxTokens - 1024)),
 	} satisfies AnthropicOptions);
-};
+}
+
+/**
+ * Context size of a response from its usage iterations. After a server-tool loop the top-level usage fields are sums
+ * over the loop's sampling iterations, which count the context once per iteration; the context is the last sampling
+ * iteration's (upstream #12293). Undefined without iterations. The top-level fields stay the billed sums for cost.
+ */
+function iterationContextTokens(iterations: BetaIterationsUsage | null | undefined): number | undefined {
+	if (!iterations) return undefined;
+	for (let i = iterations.length - 1; i >= 0; i--) {
+		const iteration = iterations[i];
+		if (iteration.type === "message" || iteration.type === "fallback_message") {
+			return (
+				iteration.input_tokens +
+				iteration.output_tokens +
+				iteration.cache_read_input_tokens +
+				iteration.cache_creation_input_tokens
+			);
+		}
+	}
+	return undefined;
+}
 
 function isOAuthToken(apiKey: string): boolean {
 	return apiKey.includes("sk-ant-oat");
@@ -1106,12 +1378,19 @@ function createClient(
 	return { client, isOAuthToken: false };
 }
 
+interface BetaFeatureFlags {
+	isOAuthToken: boolean;
+	/** Tool changes are sent as native `tool_addition` / `tool_removal` blocks. */
+	nativeToolChanges: boolean;
+	/** The session uses message threads. */
+	messageThreads: boolean;
+}
+
 function getBetaFeatures(
 	model: Model<"anthropic-messages">,
 	context: TranscriptContext,
-	isOAuthToken: boolean,
-	nativeToolChanges: boolean,
-	options?: AnthropicOptions,
+	options: AnthropicOptions | undefined,
+	{ isOAuthToken, nativeToolChanges, messageThreads }: BetaFeatureFlags,
 ): NonNullable<MessageCreateParamsStreaming["betas"]> {
 	let configuredFeatures: string | null | undefined;
 	for (const headers of [model.headers, options?.headers]) {
@@ -1147,15 +1426,23 @@ function getBetaFeatures(
 		features.push(MID_CONVERSATION_OUTPUT_CONFIG_BETA, THINKING_BINDING_CONTROLS_BETA);
 	}
 	if (nativeToolChanges) features.push(INLINE_TOOLS_BETA);
+	if (messageThreads) features.push(MESSAGE_THREADS_BETA);
 	return [...new Set(features)];
+}
+
+interface BuildParamsFlags {
+	/** Send `strict: "prefer"` tools without strict schemas, after Anthropic rejected them in this request or session. */
+	disablePreferredStrictTools: boolean;
+	/** The session uses message threads, so the threads beta is sent. */
+	messageThreads: boolean;
 }
 
 function buildParams(
 	model: Model<"anthropic-messages">,
 	context: TranscriptContext,
 	isOAuthToken: boolean,
-	options?: AnthropicOptions,
-	disablePreferredStrictTools = false,
+	options: AnthropicOptions | undefined,
+	flags: BuildParamsFlags,
 ): {
 	params: MessageCreateParamsStreaming;
 	hasPreferredStrictTools: boolean;
@@ -1164,6 +1451,7 @@ function buildParams(
 } {
 	const { cacheControl } = getCacheControl(model, options?.cacheRetention, options?.env);
 	const compat = getAnthropicCompat(model);
+	const claudeCodeToolNames = isOAuthToken && options?.claudeCodeToolNames !== false;
 	const initialSystemMessage = getInitialSystemMessage(context.messages);
 	const initialSystemText = initialSystemMessage ? getSystemMessageText(initialSystemMessage) : "";
 	const transformedMessages = transformMessages(context.messages, model, normalizeToolCallId);
@@ -1176,11 +1464,11 @@ function buildParams(
 	const convertToolDefinitions = (tools: Tool[], toolCacheControl?: CacheControlEphemeral): BetaTool[] => {
 		const definitions = convertTools(
 			tools,
-			isOAuthToken,
+			claudeCodeToolNames,
 			compat.supportsEagerToolInputStreaming,
 			compat.supportsStrictTools,
 			toolCacheControl,
-			disablePreferredStrictTools,
+			flags.disablePreferredStrictTools,
 		);
 		if (
 			definitions.some(
@@ -1200,14 +1488,18 @@ function buildParams(
 	const effortMessages = model.compat?.supportsMidConvoEffort === true && !thinkingDisabled;
 	const converted = convertMessages(
 		conversationMessages,
-		isOAuthToken,
+		claudeCodeToolNames,
 		cacheControl,
 		compat.allowEmptySignature,
 		effortMessages ? model.provider : undefined,
 		nativeToolChanges ? convertToolDefinitions : undefined,
 	);
 	const activeEffort = options?.effort ?? "high";
-	const betaFeatures = getBetaFeatures(model, context, isOAuthToken, nativeToolChanges, options);
+	const betaFeatures = getBetaFeatures(model, context, options, {
+		isOAuthToken,
+		nativeToolChanges,
+		messageThreads: flags.messageThreads,
+	});
 	const params: MessageCreateParamsStreaming = {
 		model: model.id,
 		messages: effortMessages ? insertThinkingLevelMessages(converted, activeEffort) : converted.messages,
@@ -1347,7 +1639,7 @@ interface ConvertedAnthropicMessages {
 
 function convertMessages(
 	transformedMessages: Message[],
-	isOAuthToken: boolean,
+	claudeCodeToolNames: boolean,
 	cacheControl?: CacheControlEphemeral,
 	allowEmptySignature = false,
 	managedProvider?: string,
@@ -1386,7 +1678,10 @@ function convertMessages(
 					if (redefined.has(tool.name)) continue;
 					blocks.push({
 						type: "tool_removal",
-						tool: { type: "tool_reference", name: isOAuthToken ? toClaudeCodeName(tool.name) : tool.name },
+						tool: {
+							type: "tool_reference",
+							name: claudeCodeToolNames ? toClaudeCodeName(tool.name) : tool.name,
+						},
 					});
 				}
 				for (const definition of convertToolDefinitions(added)) {
@@ -1474,7 +1769,7 @@ function convertMessages(
 					blocks.push({
 						type: "tool_use",
 						id: block.id,
-						name: isOAuthToken ? toClaudeCodeName(block.name) : block.name,
+						name: claudeCodeToolNames ? toClaudeCodeName(block.name) : block.name,
 						input: block.arguments ?? {},
 					});
 				}
@@ -1618,7 +1913,7 @@ const isAnthropicStrictUnsupportedKeyword: UnsupportedStrictSchemaKeywordCheck =
 
 function convertTools(
 	tools: Tool[],
-	isOAuthToken: boolean,
+	claudeCodeToolNames: boolean,
 	supportsEagerToolInputStreaming: boolean,
 	supportsStrictTools: boolean,
 	cacheControl?: CacheControlEphemeral,
@@ -1635,15 +1930,20 @@ function convertTools(
 		const schema = parameters as {
 			properties?: unknown;
 			required?: string[];
+			additionalProperties?: unknown;
+			$schema?: string;
 			$defs?: unknown;
 			definitions?: unknown;
 		};
-		// Keep shared definitions so property $refs still resolve. Other root keywords stay out:
-		// Anthropic rejects root anyOf/oneOf/allOf with a 400.
+		// Keep the declared dialect so nested keywords (such as Draft 7 tuple items) are read correctly.
+		// Keep shared definitions for property $refs and additionalProperties for extra arguments.
+		// Other root keywords stay out: Anthropic rejects root anyOf/oneOf/allOf with a 400.
 		const legacyInputSchema = {
 			type: "object" as const,
 			properties: schema.properties ?? {},
 			required: schema.required ?? [],
+			...(schema.additionalProperties === undefined ? {} : { additionalProperties: schema.additionalProperties }),
+			...(schema.$schema === undefined ? {} : { $schema: schema.$schema }),
 			...(schema.$defs === undefined ? {} : { $defs: schema.$defs }),
 			...(schema.definitions === undefined ? {} : { definitions: schema.definitions }),
 		};
@@ -1656,7 +1956,7 @@ function convertTools(
 				: legacyInputSchema;
 
 		return {
-			name: isOAuthToken ? toClaudeCodeName(tool.name) : tool.name,
+			name: claudeCodeToolNames ? toClaudeCodeName(tool.name) : tool.name,
 			description: tool.description,
 			...(supportsEagerToolInputStreaming ? { eager_input_streaming: true } : {}),
 			...(strict === true ? { strict: true } : {}),
@@ -1688,6 +1988,11 @@ function mapStopReason(
 			return { stopReason: "stop" }; // We don't supply stop sequences, so this should never happen
 		case "sensitive": // Content flagged by safety filters (not yet in SDK types)
 			return { stopReason: "error", errorMessage: "Provider stopped with: sensitive" };
+		case SCHEMA_ENFORCEMENT_FAILED:
+			return {
+				stopReason: "error",
+				errorMessage: `Claude's output did not match a strict schema (${SCHEMA_ENFORCEMENT_FAILED}); the request can be sent again`,
+			};
 		default:
 			// Handle unknown stop reasons gracefully (API may add new values)
 			throw new Error(`Unhandled stop reason: ${reason}`);

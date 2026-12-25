@@ -76,6 +76,59 @@ function identityConverter(messages: AgentMessage[]): Message[] {
 	) as Message[];
 }
 
+/** Run one turn whose assistant message calls `tool` three times, then a final text turn. */
+async function runToolBatch(
+	tool: AgentTool,
+	config: Partial<AgentLoopConfig>,
+	signal: AbortSignal,
+): Promise<{ events: AgentEvent[]; messages: AgentMessage[] }> {
+	const context: AgentContext = { messages: [], tools: [tool] };
+	let callIndex = 0;
+	const stream = agentLoop(
+		[createUserMessage("run three")],
+		context,
+		{ model: createModel(), convertToLlm: identityConverter, ...config },
+		signal,
+		() => {
+			const mockStream = createAssistantMessageEventStream();
+			queueMicrotask(() => {
+				if (callIndex === 0) {
+					const message = createAssistantMessage(
+						["first", "second", "third"].map((value, index) => ({
+							type: "toolCall" as const,
+							id: `tool-${index + 1}`,
+							name: tool.name,
+							arguments: { value },
+						})),
+						"toolUse",
+					);
+					mockStream.push({ type: "done", reason: "toolUse", message });
+				} else {
+					const message = createAssistantMessage([], "aborted");
+					mockStream.push({ type: "error", reason: "aborted", error: message });
+				}
+				callIndex++;
+			});
+			return mockStream;
+		},
+	);
+	const events: AgentEvent[] = [];
+	for await (const event of stream) events.push(event);
+	return { events, messages: await stream.result() };
+}
+
+function toolResultTexts(messages: AgentMessage[]): Array<[string, string]> {
+	return messages.flatMap((message) =>
+		message.role === "toolResult"
+			? [[message.toolCallId, message.content.map((block) => (block.type === "text" ? block.text : "")).join("")]]
+			: [],
+	);
+}
+
+function toolEventIds(events: AgentEvent[], type: "tool_execution_start" | "tool_execution_end"): string[] {
+	return events.flatMap((event) => (event.type === type ? [event.toolCallId] : []));
+}
+
 describe("default stream function compatibility", () => {
 	it("uses the configured default when a legacy caller omits streamFn", async () => {
 		let calls = 0;
@@ -946,6 +999,76 @@ describe("agentLoop with AgentMessage", () => {
 		expect(toolResultIds).toEqual(["tool-1", "tool-2"]);
 	});
 
+	// #9986
+	it("answers every tool call of a sequential batch aborted mid-batch", async () => {
+		const toolSchema = obj({ value: str() });
+		const controller = new AbortController();
+		const executed: string[] = [];
+		const tool: AgentTool<typeof toolSchema, { value: string }> = {
+			name: "slow",
+			label: "Slow",
+			description: "Slow tool",
+			parameters: toolSchema,
+			executionMode: "sequential",
+			async execute(_toolCallId, params) {
+				executed.push(params.value);
+				// The user aborts while the first call runs.
+				controller.abort();
+				throw new Error("interrupted");
+			},
+		};
+
+		const { events, messages } = await runToolBatch(tool, {}, controller.signal);
+
+		expect(executed).toEqual(["first"]);
+		expect(toolResultTexts(messages)).toEqual([
+			["tool-1", "interrupted"],
+			["tool-2", "Operation aborted"],
+			["tool-3", "Operation aborted"],
+		]);
+		expect(toolEventIds(events, "tool_execution_start")).toEqual(["tool-1", "tool-2", "tool-3"]);
+		expect(toolEventIds(events, "tool_execution_end")).toEqual(["tool-1", "tool-2", "tool-3"]);
+	});
+
+	// #9986
+	it("answers every tool call of a parallel batch aborted while calls are prepared", async () => {
+		const toolSchema = obj({ value: str() });
+		const controller = new AbortController();
+		const executed: string[] = [];
+		const tool: AgentTool<typeof toolSchema, { value: string }> = {
+			name: "slow",
+			label: "Slow",
+			description: "Slow tool",
+			parameters: toolSchema,
+			async execute(_toolCallId, params) {
+				executed.push(params.value);
+				return { content: [{ type: "text", text: params.value }], details: { value: params.value } };
+			},
+		};
+		// The user aborts while a hook decides about the second call, for example at a permission prompt.
+		const hookCalls: string[] = [];
+		const config: Partial<AgentLoopConfig> = {
+			beforeToolCall: async ({ toolCall }) => {
+				hookCalls.push(toolCall.id);
+				if (toolCall.id === "tool-2") controller.abort();
+				return undefined;
+			},
+		};
+
+		const { events, messages } = await runToolBatch(tool, config, controller.signal);
+
+		expect(executed).toEqual([]);
+		// The hook is not asked about a call that will not run.
+		expect(hookCalls).toEqual(["tool-1", "tool-2"]);
+		expect(toolResultTexts(messages)).toEqual([
+			["tool-1", "Operation aborted"],
+			["tool-2", "Operation aborted"],
+			["tool-3", "Operation aborted"],
+		]);
+		expect(toolEventIds(events, "tool_execution_start")).toEqual(["tool-1", "tool-2", "tool-3"]);
+		expect(toolEventIds(events, "tool_execution_end").sort()).toEqual(["tool-1", "tool-2", "tool-3"]);
+	});
+
 	it("should force sequential execution when one of multiple tools has executionMode=sequential", async () => {
 		const toolSchema = obj({ value: str() });
 		const executionOrder: string[] = [];
@@ -1030,6 +1153,98 @@ describe("agentLoop with AgentMessage", () => {
 		// Fast tool should NOT run before slow tool finishes
 		expect(executionOrder[0]).toBe("slow:a");
 		expect(executionOrder).toContain("fast:b");
+	});
+
+	// upstream #11950: a sequential tool is a barrier, so a read after a bash call sees what the bash wrote, while the
+	// calls between barriers still overlap.
+	it("treats sequential tools as barriers and runs the calls between them in parallel", async () => {
+		const toolSchema = obj({ value: str() });
+		const log: string[] = [];
+		let active = 0;
+		let activeReads = 0;
+		let maxActiveReads = 0;
+		let overlapWithShell = false;
+
+		const shellTool: AgentTool<typeof toolSchema, { value: string }> = {
+			name: "shell",
+			label: "Shell",
+			description: "Shell tool",
+			parameters: toolSchema,
+			executionMode: "sequential",
+			async execute(toolCallId, params) {
+				log.push(`start:${toolCallId}`);
+				active++;
+				if (active !== 1) overlapWithShell = true;
+				await new Promise((resolve) => setTimeout(resolve, 10));
+				if (active !== 1) overlapWithShell = true;
+				active--;
+				log.push(`end:${toolCallId}`);
+				return { content: [{ type: "text", text: params.value }], details: { value: params.value } };
+			},
+		};
+		const readTool: AgentTool<typeof toolSchema, { value: string }> = {
+			name: "read",
+			label: "Read",
+			description: "Read tool",
+			parameters: toolSchema,
+			async execute(toolCallId, params) {
+				log.push(`start:${toolCallId}`);
+				active++;
+				activeReads++;
+				maxActiveReads = Math.max(maxActiveReads, activeReads);
+				await new Promise((resolve) => setTimeout(resolve, 10));
+				activeReads--;
+				active--;
+				log.push(`end:${toolCallId}`);
+				return { content: [{ type: "text", text: params.value }], details: { value: params.value } };
+			},
+		};
+
+		const context: AgentContext = { messages: [], tools: [shellTool, readTool] };
+		const config: AgentLoopConfig = { model: createModel(), convertToLlm: identityConverter };
+		const calls = [
+			["1", "read"],
+			["2", "shell"],
+			["3", "read"],
+			["4", "read"],
+			["5", "read"],
+			["6", "shell"],
+			["7", "shell"],
+		] as const;
+
+		let callIndex = 0;
+		const stream = agentLoop([createUserMessage("go")], context, config, undefined, () => {
+			const mockStream = createAssistantMessageEventStream();
+			queueMicrotask(() => {
+				const message =
+					callIndex === 0
+						? createAssistantMessage(
+								calls.map(([id, name]) => ({ type: "toolCall", id, name, arguments: { value: id } })),
+								"toolUse",
+							)
+						: createAssistantMessage([{ type: "text", text: "done" }]);
+				mockStream.push({ type: "done", reason: callIndex === 0 ? "toolUse" : "stop", message });
+				callIndex++;
+			});
+			return mockStream;
+		});
+
+		const events: AgentEvent[] = [];
+		for await (const event of stream) {
+			events.push(event);
+		}
+
+		const at = (entry: string) => log.indexOf(entry);
+		expect(at("end:1")).toBeLessThan(at("start:2"));
+		expect(at("end:2")).toBeLessThan(Math.min(at("start:3"), at("start:4"), at("start:5")));
+		expect(Math.max(at("end:3"), at("end:4"), at("end:5"))).toBeLessThan(at("start:6"));
+		expect(at("end:6")).toBeLessThan(at("start:7"));
+		expect(maxActiveReads).toBe(3);
+		expect(overlapWithShell).toBe(false);
+		const toolResultIds = events.flatMap((event) =>
+			event.type === "message_end" && event.message.role === "toolResult" ? [event.message.toolCallId] : [],
+		);
+		expect(toolResultIds).toEqual(["1", "2", "3", "4", "5", "6", "7"]);
 	});
 
 	it("should allow parallel execution when all tools have executionMode=parallel", async () => {
@@ -2209,6 +2424,24 @@ describe("runToolCall", () => {
 		expect(updates).toEqual([{ content: [{ type: "text", text: "partial" }], details: {} }]);
 		// Validation failures and unknown tools never reach the hooks; blocked calls skip afterToolCall.
 		expect(hookCalls).toEqual(["before a", "after a", "before c", "before e", "after e"]);
+	});
+
+	it("answers a call of a tool it does not have with missingToolError's text, else not found", async () => {
+		const options = {
+			tools: [echo],
+			assistantMessage,
+			context: { messages: [] },
+			missingToolError: ({ name }: { name: string }) =>
+				name === "hidden" ? "Call hidden from a script" : undefined,
+		};
+		expect(await runToolCall(call("a", "hidden", {}), options)).toMatchObject({
+			result: { content: [{ type: "text", text: "Call hidden from a script" }] },
+			isError: true,
+		});
+		expect(await runToolCall(call("b", "missing", {}), options)).toMatchObject({
+			result: { content: [{ type: "text", text: "Tool missing not found" }] },
+			isError: true,
+		});
 	});
 
 	it("lets afterToolCall replace structured content and drops it when only content is replaced", async () => {

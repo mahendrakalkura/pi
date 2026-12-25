@@ -15,7 +15,6 @@ const internalPackagePrefix = "@earendil-works/pi-";
 const internalPackageNames = new Set(["@earendil-works/chord"]);
 const installPackageName = "@earendil-works/pi-coding-agent-install";
 const allowedInstallScriptPackages = new Map([
-	["@google/genai@2.21.0", "preinstall is a no-op in the published package"],
 	["protobufjs@7.6.6", "postinstall only warns about protobufjs version scheme mismatches"],
 ]);
 
@@ -41,7 +40,7 @@ function packageDependencies(entry) {
 }
 
 function sortedObject(object) {
-	return Object.fromEntries(Object.entries(object).sort(([a], [b]) => a.localeCompare(b)));
+	return Object.fromEntries(Object.entries(object).sort(([a], [b]) => a.localeCompare(b, "en")));
 }
 
 function sortedPackageEntry(entry) {
@@ -72,7 +71,7 @@ function sortedPackageEntry(entry) {
 			sorted[field] = entry[field];
 		}
 	}
-	for (const [field, value] of Object.entries(entry).sort(([a], [b]) => a.localeCompare(b))) {
+	for (const [field, value] of Object.entries(entry).sort(([a], [b]) => a.localeCompare(b, "en"))) {
 		if (sorted[field] === undefined) {
 			sorted[field] = value;
 		}

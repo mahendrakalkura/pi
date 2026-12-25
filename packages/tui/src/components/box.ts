@@ -1,10 +1,21 @@
-import { type Component, dispatchMouseEvent, type TuiMouseDispatchResult, type TuiMouseEvent } from "../tui.ts";
+import {
+	type ChildLines,
+	type Component,
+	dispatchMouseToChildLines,
+	markReportsChanges,
+	renderChildLines,
+	reportRenderChange,
+	reportsChanges,
+	setRenderOwner,
+	setSubtreeReportsChanges,
+	type TuiMouseDispatchResult,
+	type TuiMouseEvent,
+} from "../tui.ts";
 import { flattenLines, visibleWidth } from "../utils.ts";
 
 type RenderCache = {
-	childLines: string[];
+	childLines: readonly string[];
 	width: number;
-	bgSample: string | undefined;
 	lines: string[];
 };
 
@@ -12,67 +23,86 @@ type RenderCache = {
  * Box component - a container that applies padding and background to all children
  */
 export class Box implements Component {
-	children: Component[] = [];
+	private childList: Component[] = [];
 	private paddingX: number;
 	private paddingY: number;
 	private bgFn?: (text: string) => string;
 
 	// Cache for rendered output
 	private cache?: RenderCache;
-	private mouseLayout?: { width: number; children: Array<{ component: Component; height: number }> };
+	private childLines?: ChildLines;
+	private readonly emptyLines: string[] = [];
 
-	constructor(paddingX = 1, paddingY = 1, bgFn?: (text: string) => string) {
+	constructor(paddingX = 0, paddingY = 1, bgFn?: (text: string) => string) {
 		this.paddingX = paddingX;
 		this.paddingY = paddingY;
 		this.bgFn = bgFn;
 	}
 
+	/** The children. Using the array, which may change it, is reported as a change (markReportsChanges()). */
+	get children(): Component[] {
+		reportRenderChange(this);
+		return this.childList;
+	}
+
+	set children(children: Component[]) {
+		this.childList = children;
+		reportRenderChange(this);
+	}
+
+	/**
+	 * The children, without reporting a use: a subclass that defines `children` as a property of its own (a class field in
+	 * JavaScript) has its array read, and is then rendered as one that does not report its changes.
+	 */
+	private ownChildren(): Component[] {
+		return Object.hasOwn(this, "children") ? (this as { children: Component[] }).children : this.childList;
+	}
+
 	addChild(component: Component): void {
-		this.children.push(component);
+		this.ownChildren().push(component);
 		this.invalidateCache();
 	}
 
 	removeChild(component: Component): void {
-		const index = this.children.indexOf(component);
+		const children = this.ownChildren();
+		const index = children.indexOf(component);
 		if (index !== -1) {
-			this.children.splice(index, 1);
+			children.splice(index, 1);
 			this.invalidateCache();
 		}
 	}
 
 	clear(): void {
-		this.children = [];
+		if (Object.hasOwn(this, "children")) (this as { children: Component[] }).children = [];
+		else this.childList = [];
 		this.invalidateCache();
 	}
 
+	/**
+	 * Set the background function and paint the lines again, like Text.setCustomBgFn(). A function whose output changes
+	 * without being set again, such as one reading the theme, needs invalidate().
+	 */
 	setBgFn(bgFn?: (text: string) => string): void {
 		this.bgFn = bgFn;
-		// Don't invalidate here - we'll detect bgFn changes by sampling output
+		this.cache = undefined;
+		reportRenderChange(this);
 	}
 
 	setPaddingX(paddingX: number): void {
+		if (this.paddingX === paddingX) return;
 		this.paddingX = paddingX;
 		this.invalidateCache();
 	}
 
 	private invalidateCache(): void {
 		this.cache = undefined;
-	}
-
-	private matchCache(width: number, childLines: string[], bgSample: string | undefined): boolean {
-		const cache = this.cache;
-		return (
-			!!cache &&
-			cache.width === width &&
-			cache.bgSample === bgSample &&
-			cache.childLines.length === childLines.length &&
-			cache.childLines.every((line, i) => line === childLines[i])
-		);
+		this.childLines = undefined;
+		reportRenderChange(this);
 	}
 
 	invalidate(): void {
 		this.invalidateCache();
-		for (const child of this.children) {
+		for (const child of this.ownChildren()) {
 			child.invalidate?.();
 		}
 	}
@@ -83,81 +113,77 @@ export class Box implements Component {
 		const contentX = event.x - this.paddingX;
 		if (contentY < 0 || contentX < 0 || contentX >= contentWidth) return undefined;
 
-		const mouseChildren =
-			this.mouseLayout?.width === contentWidth
-				? this.mouseLayout.children
-				: this.children.map((component) => ({ component, height: component.render(contentWidth).length }));
-		let childY = 0;
-		for (const { component: child, height: childHeight } of mouseChildren) {
-			if (contentY >= childY && contentY < childY + childHeight) {
-				return dispatchMouseEvent(child, {
-					...event,
-					x: contentX,
-					y: contentY - childY,
-					width: contentWidth,
-					height: childHeight,
-				});
-			}
-			childY += childHeight;
-		}
-		return undefined;
+		const layout =
+			this.childLines?.width === contentWidth
+				? this.childLines
+				: renderChildLines(this.ownChildren(), contentWidth, undefined);
+		return dispatchMouseToChildLines(layout, { ...event, x: contentX, y: contentY, width: contentWidth });
 	}
 
-	render(width: number): string[] {
-		if (this.children.length === 0) {
-			return [];
+	render(width: number): readonly string[] {
+		const children = this.ownChildren();
+		if (children.length === 0) {
+			setSubtreeReportsChanges(this, children === this.childList);
+			return this.emptyLines;
 		}
 
 		const contentWidth = Math.max(1, width - this.paddingX * 2);
-		const leftPad = " ".repeat(this.paddingX);
 
-		// Render all children. Keep the child lines unpadded: children usually return the same string
-		// objects every frame, so the cache check below is a cheap identity comparison per line.
-		// Padding here would create new strings that must be compared character by character.
-		const childLines: string[] = [];
-		const mouseChildren: Array<{ component: Component; height: number }> = [];
-		for (const child of this.children) {
-			const lines = child.render(contentWidth);
-			mouseChildren.push({ component: child, height: lines.length });
-			for (const line of lines) {
-				childLines.push(line);
-			}
-		}
-		this.mouseLayout = { width: contentWidth, children: mouseChildren };
+		// Keep the child lines unpadded: unchanged children keep their line array, so the cache check
+		// below is one identity comparison. Padding here would create new strings every frame.
+		for (const child of children) setRenderOwner(child, this);
+		this.childLines = renderChildLines(children, contentWidth, this.childLines);
+		const childLines = this.childLines.joinLines();
+		// (Told of the children's changes; its own are reported only if theirs all are.)
+		setSubtreeReportsChanges(this, children === this.childList && children.every((child) => reportsChanges(child)));
 
 		if (childLines.length === 0) {
-			return [];
+			return this.emptyLines;
 		}
 
-		// Check if bgFn output changed by sampling
-		const bgSample = this.bgFn ? this.bgFn("test") : undefined;
-
-		// Check cache validity
-		if (this.matchCache(width, childLines, bgSample)) {
-			return this.cache!.lines;
+		// Calling bgFn here to detect a theme change cost a string per box per frame, which added up over the tool rows of
+		// a long transcript; theme changes invalidate() instead.
+		// What was painted at this width: still good for the child lines that are the same.
+		const cache = this.cache?.width === width ? this.cache : undefined;
+		if (cache?.childLines === childLines) {
+			return cache.lines;
 		}
 
 		// Apply background and padding
+		const leftPad = " ".repeat(this.paddingX);
 		const result: string[] = [];
+		let reused = cache !== undefined && cache.childLines.length === childLines.length;
 
 		// Top padding
 		for (let i = 0; i < this.paddingY; i++) {
-			result.push(this.applyBg("", width));
+			result.push(cache ? cache.lines[i]! : this.applyBg("", width));
 		}
 
 		// Content
-		for (const line of childLines) {
-			result.push(this.applyBg(leftPad + line, width));
+		for (let i = 0; i < childLines.length; i++) {
+			const line = childLines[i]!;
+			if (cache !== undefined && i < cache.childLines.length && cache.childLines[i] === line) {
+				result.push(cache.lines[this.paddingY + i]!);
+			} else {
+				reused = false;
+				result.push(this.applyBg(leftPad + line, width));
+			}
 		}
 
 		// Bottom padding
 		for (let i = 0; i < this.paddingY; i++) {
-			result.push(this.applyBg("", width));
+			result.push(cache ? cache.lines[cache.lines.length - this.paddingY + i]! : this.applyBg("", width));
+		}
+
+		// Every line is what it was: keep the array, so the parent sees this box unchanged.
+		if (reused) {
+			cache!.childLines = childLines;
+			return cache!.lines;
 		}
 
 		// Update cache
 		flattenLines(result);
-		this.cache = { childLines, width, bgSample, lines: result };
+		this.cache = { childLines, width, lines: result };
 
 		return result;
 	}
@@ -170,3 +196,5 @@ export class Box implements Component {
 		return this.bgFn ? this.bgFn(padded) : padded;
 	}
 }
+
+markReportsChanges(Box);

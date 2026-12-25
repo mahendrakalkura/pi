@@ -38,6 +38,26 @@
         byId.set(entry.id, entry);
       }
 
+      // Parent links that form a cycle (a damaged session) would keep every walk below going. The link that closes a
+      // cycle is cut as the session manager cuts it: walking up from the last entry first, the entry whose parent is
+      // already on the walk becomes a root.
+      const cycleDone = new Set();
+      for (let i = entries.length - 1; i >= 0; i--) {
+        const onPath = new Set();
+        let current = byId.get(entries[i].id);
+        let last;
+        while (current && !cycleDone.has(current.id)) {
+          if (onPath.has(current.id)) {
+            last.parentId = null;
+            break;
+          }
+          onPath.add(current.id);
+          last = current;
+          current = current.parentId ? byId.get(current.parentId) : undefined;
+        }
+        for (const id of onPath) cycleDone.add(id);
+      }
+
       // Tool call lookup (toolCallId -> {name, arguments})
       const toolCallMap = new Map();
       for (const entry of entries) {
@@ -83,8 +103,10 @@
           });
         }
 
-        // Build parent-child relationships
+        // Build parent-child relationships. A repeated ID is placed once, from the entry byId holds: its other
+        // occurrences would add links the cycle cut above does not see.
         for (const entry of entries) {
+          if (byId.get(entry.id) !== entry) continue;
           const node = nodeMap.get(entry.id);
           if (entry.parentId === null || entry.parentId === undefined || entry.parentId === entry.id) {
             roots.push(node);
@@ -689,6 +711,14 @@
           .replace(/'/g, '&#39;');
       }
 
+      /**
+       * A count from the session file (Pi writes a number there) as page text. A hand-made session file can hold
+       * anything in its place, so it is read as a number and escaped.
+       */
+      function formatCount(value) {
+        return escapeHtml(Number(value).toLocaleString());
+      }
+
       function sanitizeMarkdownUrl(value) {
         const href = String(value || '').trim().replace(/[\x00-\x1f\x7f]/g, '');
         if (!href) return href;
@@ -766,7 +796,7 @@
             return labelHtml + `<span class="tree-muted">[${escapeHtml(msg.role)}]</span>`;
           }
           case 'compaction':
-            return labelHtml + `<span class="tree-compaction">[compaction: ${Math.round(entry.tokensBefore/1000)}k tokens]</span>`;
+            return labelHtml + `<span class="tree-compaction">[compaction: ${escapeHtml(Math.round(entry.tokensBefore/1000))}k tokens]</span>`;
           case 'branch_summary': {
             const summary = truncate(normalize(entry.summary || ''));
             return labelHtml + `<span class="tree-branch-summary">[branch summary]:</span> ${escapeHtml(summary)}`;
@@ -1147,7 +1177,7 @@
 
               if (rendered.resultHtmlCollapsed && rendered.resultHtmlExpanded && rendered.resultHtmlCollapsed !== rendered.resultHtmlExpanded) {
                 // Both collapsed and expanded differ - render expandable section
-                html += `<div class="tool-output expandable ansi-rendered" onclick="if(window.getSelection().toString())return;this.classList.toggle('expanded')">
+                html += `<div class="tool-output expandable ansi-rendered" onclick="if(window.getSelection().toString()||event.target.closest('a'))return;this.classList.toggle('expanded')">
                   <div class="output-preview">${rendered.resultHtmlCollapsed}</div>
                   <div class="output-full">${rendered.resultHtmlExpanded}</div>
                 </div>`;
@@ -1392,7 +1422,7 @@
             if (msg.cancelled) {
               html += '<div style="color: var(--warning)">(cancelled)</div>';
             } else if (msg.exitCode !== 0 && msg.exitCode !== null) {
-              html += `<div style="color: var(--error)">(exit ${msg.exitCode})</div>`;
+              html += `<div style="color: var(--error)">(exit ${escapeHtml(msg.exitCode)})</div>`;
             }
             html += '</div>';
             return html;
@@ -1426,8 +1456,8 @@
         if (entry.type === 'compaction') {
           return `<div class="compaction" id="${entryDomId}" onclick="if(window.getSelection().toString())return;this.classList.toggle('expanded')">
             <div class="compaction-label">[compaction]</div>
-            <div class="compaction-collapsed">Compacted from ${entry.tokensBefore.toLocaleString()} tokens</div>
-            <div class="compaction-content"><strong>Compacted from ${entry.tokensBefore.toLocaleString()} tokens</strong>\n\n${escapeHtml(entry.summary)}</div>
+            <div class="compaction-collapsed">Compacted from ${formatCount(entry.tokensBefore)} tokens</div>
+            <div class="compaction-content"><strong>Compacted from ${formatCount(entry.tokensBefore)} tokens</strong>\n\n${escapeHtml(entry.summary)}</div>
           </div>`;
         }
 
@@ -1460,6 +1490,30 @@
         const cost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
         const models = new Set();
 
+        // Counts every usage /session and the footer count: assistant replies, tool results, cache
+        // warming and other usage entries, compactions and branch summaries.
+        function addUsage(usage) {
+          if (!usage) return;
+          // (Numbers, as Pi writes them; read as numbers, as a session file can hold anything there.)
+          tokens.input += Number(usage.input) || 0;
+          tokens.output += Number(usage.output) || 0;
+          tokens.cacheRead += Number(usage.cacheRead) || 0;
+          tokens.cacheWrite += Number(usage.cacheWrite) || 0;
+          if (!usage.cost) return;
+          const componentTotal =
+            (Number(usage.cost.input) || 0) +
+            (Number(usage.cost.output) || 0) +
+            (Number(usage.cost.cacheRead) || 0) +
+            (Number(usage.cost.cacheWrite) || 0);
+          cost.input += Number(usage.cost.input) || 0;
+          cost.output += Number(usage.cost.output) || 0;
+          cost.cacheRead += Number(usage.cost.cacheRead) || 0;
+          cost.cacheWrite += Number(usage.cost.cacheWrite) || 0;
+          // Provider-reported totals can intentionally differ from catalog-estimated components.
+          // Fall back to the component sum for sessions written before cost.total was recorded.
+          cost.total += typeof usage.cost.total === 'number' ? usage.cost.total : componentTotal;
+        }
+
         for (const entry of entryList) {
           if (entry.type === 'message') {
             const msg = entry.message;
@@ -1467,33 +1521,21 @@
             if (msg.role === 'assistant') {
               assistantMessages++;
               if (msg.model) models.add(msg.provider ? `${msg.provider}/${msg.model}` : msg.model);
-              if (msg.usage) {
-                tokens.input += msg.usage.input || 0;
-                tokens.output += msg.usage.output || 0;
-                tokens.cacheRead += msg.usage.cacheRead || 0;
-                tokens.cacheWrite += msg.usage.cacheWrite || 0;
-                if (msg.usage.cost) {
-                  const componentTotal =
-                    (msg.usage.cost.input || 0) +
-                    (msg.usage.cost.output || 0) +
-                    (msg.usage.cost.cacheRead || 0) +
-                    (msg.usage.cost.cacheWrite || 0);
-                  cost.input += msg.usage.cost.input || 0;
-                  cost.output += msg.usage.cost.output || 0;
-                  cost.cacheRead += msg.usage.cost.cacheRead || 0;
-                  cost.cacheWrite += msg.usage.cost.cacheWrite || 0;
-                  // Provider-reported totals can intentionally differ from catalog-estimated components.
-                  // Fall back to the component sum for sessions written before cost.total was recorded.
-                  cost.total += typeof msg.usage.cost.total === 'number' ? msg.usage.cost.total : componentTotal;
-                }
-              }
+              addUsage(msg.usage);
               toolCalls += msg.content.filter(c => c.type === 'toolCall').length;
             }
-            if (msg.role === 'toolResult') toolResults++;
+            if (msg.role === 'toolResult') {
+              toolResults++;
+              addUsage(msg.usage);
+            }
+          } else if (entry.type === 'usage') {
+            addUsage(entry.usage);
           } else if (entry.type === 'compaction') {
             compactions++;
+            addUsage(entry.usage);
           } else if (entry.type === 'branch_summary') {
             branchSummaries++;
+            addUsage(entry.usage);
           } else if (entry.type === 'custom_message') {
             customMessages++;
           }
@@ -1752,17 +1794,19 @@
             out += '>' + this.parser.parseInline(token.tokens) + '</a>';
             return out;
           },
-          // Sanitize image src URLs with the same scheme allow-list.
+          // Images are shown as links to them, not loaded: opening the page must not fetch anything, as an image URL
+          // can carry text from the session out to its server. Sanitized with the same scheme allow-list as links.
           image(token) {
             const href = sanitizeMarkdownUrl(token.href);
-            if (href === null) {
-              return escapeHtml(token.text || '');
+            const text = escapeHtml(token.text || token.href || '');
+            if (!href) {
+              return text;
             }
-            let out = '<img src="' + escapeHtml(href) + '" alt="' + escapeHtml(token.text || '') + '"';
+            let out = '<a href="' + escapeHtml(href) + '" class="markdown-image-link"';
             if (token.title) {
               out += ' title="' + escapeHtml(token.title) + '"';
             }
-            out += '>';
+            out += '>' + text + '</a>';
             return out;
           },
           // Code blocks: syntax highlight, no HTML escaping

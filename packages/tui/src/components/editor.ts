@@ -1,4 +1,4 @@
-import type { AutocompleteProvider, AutocompleteSuggestions } from "../autocomplete.ts";
+import type { AutocompleteItem, AutocompleteProvider, AutocompleteSuggestions } from "../autocomplete.ts";
 import { getKeybindings } from "../keybindings.ts";
 import { decodePrintableKey, matchesKey } from "../keys.ts";
 import { KillRing } from "../kill-ring.ts";
@@ -101,6 +101,21 @@ function segmentWithMarkers(
 }
 
 /**
+ * The grapheme of `text` that contains code unit `index` (undefined outside the text), without segmenting the rest of
+ * the text. On the first code unit of a surrogate pair it asks for the second, which is always in the same grapheme:
+ * JSC's Segments.containing() returns the previous grapheme joined to the right one for the first (for "b👍" and
+ * index 1, "b👍" at 0).
+ */
+function graphemeAt(text: string, index: number): Intl.SegmentData | undefined {
+	const code = text.charCodeAt(index);
+	if (code >= 0xd800 && code <= 0xdbff) {
+		const next = text.charCodeAt(index + 1);
+		if (next >= 0xdc00 && next <= 0xdfff) return graphemeSegmenter.segment(text).containing(index + 1);
+	}
+	return graphemeSegmenter.segment(text).containing(index);
+}
+
+/**
  * Represents a chunk of text for word-wrap layout.
  * Tracks both the text content and its position in the original line.
  */
@@ -124,6 +139,13 @@ export interface TextChunk {
 export function wordWrapLine(line: string, maxWidth: number, preSegmented?: Intl.SegmentData[]): TextChunk[] {
 	if (!line || maxWidth <= 0) {
 		return [{ text: "", startIndex: 0, endIndex: 0 }];
+	}
+
+	if (!preSegmented) {
+		const standaloneWidth = standaloneTextWidth(line);
+		if (canWrapStandalone(line, standaloneWidth, maxWidth)) {
+			return wordWrapStandaloneLine(line, maxWidth, standaloneWidth);
+		}
 	}
 
 	const lineWidth = visibleWidth(line);
@@ -170,9 +192,12 @@ export function wordWrapLine(line: string, maxWidth: number, preSegmented?: Intl
 			wrapOppIndex = -1;
 		}
 
-		if (gWidth > maxWidth) {
+		if (gWidth > maxWidth && preSegmented) {
 			// Single atomic segment wider than maxWidth (e.g. paste marker
 			// in a narrow terminal). Re-wrap it at grapheme granularity.
+			// (Only a pre-segmented line has segments of several graphemes:
+			// one grapheme wider than maxWidth, such as a wide character at
+			// width 1, cannot be split and stays a chunk of its own.)
 
 			// The segment remains logically atomic for cursor
 			// movement / editing — the split is purely visual for word-wrap layout.
@@ -215,6 +240,142 @@ export function wordWrapLine(line: string, maxWidth: number, preSegmented?: Intl
 	return chunks;
 }
 
+/**
+ * The width of a UTF-16 code unit that is always a grapheme of its own, whatever is beside it, or 0 for any other:
+ *
+ * - 1: printable ASCII, Latin-1 and Latin Extended letters and signs (not the soft hyphen), typographic punctuation,
+ *   arrows and mathematical operators, box drawing, block elements and geometric shapes (the set visibleWidth()
+ *   measures without segmenting);
+ * - 2: CJK ideographs, kana, Hangul syllables, CJK punctuation and fullwidth forms.
+ *
+ * Anything that could join one of these into a larger grapheme, such as a combining mark (the kana voicing marks
+ * included), a Hangul jamo, a zero-width joiner or a variation selector, is outside the set.
+ */
+function standaloneCharWidth(code: number): number {
+	if (code < 0x3000) {
+		return (code >= 0x20 && code <= 0x7e) ||
+			(code >= 0xa0 && code <= 0x2ff && code !== 0xad) ||
+			(code >= 0x2010 && code <= 0x2027) ||
+			(code >= 0x2190 && code <= 0x22ff) ||
+			(code >= 0x2500 && code <= 0x25fc)
+			? 1
+			: 0;
+	}
+	return code <= 0x3029 ||
+		(code >= 0x3041 && code <= 0x3096) ||
+		(code >= 0x309d && code <= 0x309f) ||
+		(code >= 0x30a1 && code <= 0x30ff) ||
+		(code >= 0x3400 && code <= 0x4dbf) ||
+		(code >= 0x4e00 && code <= 0x9fff) ||
+		(code >= 0xac00 && code <= 0xd7a3) ||
+		(code >= 0xff01 && code <= 0xff60) ||
+		(code >= 0xffe0 && code <= 0xffe6)
+		? 2
+		: 0;
+}
+
+/** The width of `text` when every character of it is a grapheme of its own (standaloneCharWidth()), else -1. */
+function standaloneTextWidth(text: string): number {
+	let width = 0;
+	for (let i = 0; i < text.length; i++) {
+		const charWidth = standaloneCharWidth(text.charCodeAt(i));
+		if (charWidth === 0) return -1;
+		width += charWidth;
+	}
+	return width;
+}
+
+/**
+ * Whether wordWrapStandaloneLine() wraps `line` at `maxWidth`: its characters are graphemes of their own, and none is
+ * wider than `maxWidth` (wordWrapLine() splits such a grapheme specially).
+ */
+function canWrapStandalone(line: string, lineWidth: number, maxWidth: number): boolean {
+	return lineWidth >= 0 && (maxWidth >= 2 || lineWidth === line.length);
+}
+
+/**
+ * visibleWidth() of an editor line: for a line of standalone characters, their widths added up, without segmenting it
+ * (visibleWidth() segments any line with a character it does not measure directly, such as CJK, every time).
+ */
+function editorLineWidth(line: string): number {
+	const width = standaloneTextWidth(line);
+	return width >= 0 ? width : visibleWidth(line);
+}
+
+/** isWhitespaceChar() for a standalone character, by its code. */
+function isStandaloneWhitespace(line: string, i: number, code: number): boolean {
+	return code === 0x20 || (code > 0x7e && isWhitespaceChar(line[i]!));
+}
+
+/**
+ * wordWrapLine() for a line whose characters are graphemes of their own (canWrapStandalone()), without segmenting it:
+ * the same greedy algorithm runs on character codes, with each character's width from standaloneCharWidth(). A long
+ * prompt line is wrapped again on every keystroke, and segmenting it cost O(line) Intl.Segmenter work per key (0.24 ms
+ * at 2,000 characters).
+ */
+function wordWrapStandaloneLine(line: string, maxWidth: number, lineWidth: number): TextChunk[] {
+	const length = line.length;
+	if (length === 0 || maxWidth <= 0) {
+		return [{ text: "", startIndex: 0, endIndex: 0 }];
+	}
+	if (lineWidth <= maxWidth) {
+		return [{ text: line, startIndex: 0, endIndex: length }];
+	}
+
+	const chunks: TextChunk[] = [];
+	let currentWidth = 0;
+	let chunkStart = 0;
+	let wrapOppIndex = -1;
+	let wrapOppWidth = 0;
+	let code = line.charCodeAt(0);
+	let isWs = isStandaloneWhitespace(line, 0, code);
+
+	for (let i = 0; i < length; i++) {
+		const charWidth = code < 0x3000 ? 1 : 2;
+
+		// Overflow check before advancing.
+		if (currentWidth + charWidth > maxWidth) {
+			if (wrapOppIndex >= 0 && currentWidth - wrapOppWidth + charWidth <= maxWidth) {
+				chunks.push({ text: line.slice(chunkStart, wrapOppIndex), startIndex: chunkStart, endIndex: wrapOppIndex });
+				chunkStart = wrapOppIndex;
+				currentWidth -= wrapOppWidth;
+			} else if (chunkStart < i) {
+				chunks.push({ text: line.slice(chunkStart, i), startIndex: chunkStart, endIndex: i });
+				chunkStart = i;
+				currentWidth = 0;
+			}
+			wrapOppIndex = -1;
+		}
+
+		currentWidth += charWidth;
+
+		// Wrap opportunity: after whitespace before non-whitespace, or between non-whitespace characters where
+		// either is CJK (no ASCII character is).
+		if (i + 1 < length) {
+			const nextCode = line.charCodeAt(i + 1);
+			const nextIsWs = isStandaloneWhitespace(line, i + 1, nextCode);
+			if (isWs) {
+				if (!nextIsWs) {
+					wrapOppIndex = i + 1;
+					wrapOppWidth = currentWidth;
+				}
+			} else if (
+				!nextIsWs &&
+				(code > 0x7e || nextCode > 0x7e) &&
+				(cjkBreakRegex.test(line[i]!) || cjkBreakRegex.test(line[i + 1]!))
+			) {
+				wrapOppIndex = i + 1;
+				wrapOppWidth = currentWidth;
+			}
+			code = nextCode;
+			isWs = nextIsWs;
+		}
+	}
+
+	chunks.push({ text: line.slice(chunkStart), startIndex: chunkStart, endIndex: length });
+	return chunks;
+}
+
 // Kitty CSI-u sequences for printable keys, including optional shifted/base codepoints.
 interface EditorState {
 	lines: string[];
@@ -229,10 +390,49 @@ interface EditorSnapshot {
 	pasteCounter: number;
 }
 
+/**
+ * A snapshot that later edits do not change. The lines array and the paste registry are changed in place, so they are
+ * copied; the strings in them are immutable and are shared. (A deep clone would copy every paste, megabytes for a pasted
+ * log, for each word typed and each character deleted, and keep every copy until the prompt is submitted.)
+ */
+function cloneEditorSnapshot(snapshot: EditorSnapshot): EditorSnapshot {
+	return {
+		state: {
+			lines: [...snapshot.state.lines],
+			cursorLine: snapshot.state.cursorLine,
+			cursorCol: snapshot.state.cursorCol,
+		},
+		pastes: new Map(snapshot.pastes),
+		pasteCounter: snapshot.pasteCounter,
+	};
+}
+
 interface LayoutLine {
 	text: string;
 	hasCursor: boolean;
 	cursorPos?: number;
+}
+
+/** One visual row: a wrapped chunk of a logical line. */
+interface VisualLine {
+	logicalLine: number;
+	startCol: number;
+	length: number;
+	text: string;
+}
+
+/** The wrapped rows of the text at one width, and what they were built from. */
+interface VisualLayout {
+	width: number;
+	/** The logical lines the rows were built from, compared line by line to find out whether they are current. */
+	lines: readonly string[];
+	/** Paste ids the rows were built with: lines with paste markers wrap their valid markers as one unit. */
+	pasteIds: Set<number>;
+	/** Wrapped chunks by logical line text, reused by the next build for lines that did not change. */
+	chunks: Map<string, TextChunk[]>;
+	rows: VisualLine[];
+	/** Index of each logical line's first row. */
+	firstRows: number[];
 }
 
 export interface EditorTheme {
@@ -276,6 +476,22 @@ function buildDebouncePattern(triggerCharacters: string[]): RegExp {
 	);
 }
 
+/**
+ * A completion item's `trigger` (the `@` of a file search) that the editor removed from the text: the `trigger`
+ * itself, its `line` and `col`, the line's text before it, and the token inserted there. The editor puts it back only
+ * in the lines it passes to the provider, while the cursor stays in that token.
+ */
+type RemovedTrigger = { trigger: string; line: number; col: number; before: string; inserted: string };
+
+/**
+ * The token an open autocomplete list replaces, as the provider saw it (completionView): its `line`, its `start`, the
+ * line's text `before` it, and the token `text` and the provider's `prefix` for it then.
+ */
+type AutocompleteToken = { line: number; start: number; before: string; text: string; prefix: string };
+
+// The text from a removed trigger to the cursor while completion continues: an unquoted path or an open quoted one.
+const removedTriggerTokenRegex = new RegExp(`^(?:"[^"]*|${unquotedAutocompleteSuffixRegex.source})$`, "u");
+
 function createScrollBorder(direction: "↑" | "↓", hiddenLineCount: number, width: number): string {
 	const availableWidth = Math.max(0, width);
 	const label = ` ${direction} ${hiddenLineCount} more `;
@@ -315,6 +531,8 @@ export class Editor implements Component, Focusable {
 
 	// Store last render geometry for cursor navigation and mouse hit-testing.
 	private lastWidth: number = 80;
+	// Cursor movement and rendering share it; without it every key wrapped the whole text several times.
+	private visualLayout?: VisualLayout;
 	private renderedVisibleLineCount = 1;
 	private renderedAutocompleteHeight = 0;
 
@@ -332,12 +550,18 @@ export class Editor implements Component, Focusable {
 	private autocompleteList?: SelectList;
 	private autocompleteState: "regular" | "force" | null = null;
 	private autocompletePrefix: string = "";
+	// The token the open list was computed for, to apply its items to the token as it is now (currentAutocompletePrefix).
+	private autocompleteToken?: AutocompleteToken;
 	private autocompleteMaxVisible: number = 5;
 	private autocompleteAbort?: AbortController;
 	private autocompleteDebounceTimer?: ReturnType<typeof setTimeout>;
 	private autocompleteRequestTask: Promise<void> = Promise.resolve();
 	private autocompleteStartToken: number = 0;
 	private autocompleteRequestId: number = 0;
+	// The trigger of the last applied completion item, removed from the text (see insertCompletion). completionView
+	// forgets it once the token changed; submit, replaced text (setText, history), undo and a new provider forget it at
+	// once, since matching text there would revive it where no completion happened.
+	private removedTrigger?: RemovedTrigger;
 
 	// Paste tracking for large pastes
 	private pastes: Map<number, string> = new Map();
@@ -370,7 +594,7 @@ export class Editor implements Component, Focusable {
 	private snappedFromCursorCol: number | null = null;
 
 	// Undo support
-	private undoStack = new UndoStack<EditorSnapshot>();
+	private undoStack = new UndoStack<EditorSnapshot>(cloneEditorSnapshot);
 
 	public onSubmit?: (text: string) => void;
 	public onChange?: (text: string) => void;
@@ -394,6 +618,38 @@ export class Editor implements Component, Focusable {
 	/** Segment text with paste-marker awareness, only merging markers with valid IDs. */
 	private segment(text: string, mode: "word" | "grapheme"): Iterable<Intl.SegmentData> {
 		return segmentWithMarkers(text, mode === "word" ? wordSegmenter : graphemeSegmenter, this.validPasteIds());
+	}
+
+	/** Whether this.segment(text, ...) is the plain Intl.Segmenter segmentation (segmentWithMarkers()'s fast path). */
+	private hasNoPasteMarkers(text: string): boolean {
+		return this.pastes.size === 0 || !text.includes("[paste #");
+	}
+
+	/**
+	 * The first grapheme of `text`, as [...this.segment(text, "grapheme")][0]. Without paste markers it is looked up
+	 * directly rather than by segmenting all of the text, which cost O(line) per keystroke on a long line.
+	 */
+	private firstGrapheme(text: string): Intl.SegmentData | undefined {
+		if (this.hasNoPasteMarkers(text)) return graphemeAt(text, 0);
+		return [...this.segment(text, "grapheme")][0];
+	}
+
+	/** The last grapheme of `text`, as [...this.segment(text, "grapheme")].at(-1) (see firstGrapheme()). */
+	private lastGrapheme(text: string): Intl.SegmentData | undefined {
+		if (this.hasNoPasteMarkers(text)) return graphemeAt(text, text.length - 1);
+		const graphemes = [...this.segment(text, "grapheme")];
+		return graphemes[graphemes.length - 1];
+	}
+
+	/** The grapheme of this.segment(text, "grapheme") that contains code unit `index`, if any (see firstGrapheme()). */
+	private graphemeContaining(text: string, index: number): Intl.SegmentData | undefined {
+		if (index < 0 || index >= text.length) return undefined;
+		if (this.hasNoPasteMarkers(text)) return graphemeAt(text, index);
+		for (const seg of this.segment(text, "grapheme")) {
+			if (seg.index > index) break;
+			if (index < seg.index + seg.segment.length) return seg;
+		}
+		return undefined;
 	}
 
 	getPaddingX(): number {
@@ -422,19 +678,21 @@ export class Editor implements Component, Focusable {
 
 	setAutocompleteProvider(provider: AutocompleteProvider): void {
 		this.cancelAutocomplete();
+		this.removedTrigger = undefined;
 		this.autocompleteProvider = provider;
 		this.setAutocompleteTriggerCharacters(provider.triggerCharacters ?? []);
 	}
 
 	/**
 	 * Add a prompt to history for up/down arrow navigation.
-	 * Called after successful submission.
+	 * A prompt already in history moves to the most recent position instead of being added twice.
 	 */
 	addToHistory(text: string): void {
 		const trimmed = text.trim();
 		if (!trimmed) return;
-		// Don't add consecutive duplicates
-		if (this.history.length > 0 && this.history[0] === trimmed) return;
+		// Callers re-add prompts when re-rendering a session (tree navigation, fork, resume).
+		const existing = this.history.indexOf(trimmed);
+		if (existing !== -1) this.history.splice(existing, 1);
 		this.history.unshift(trimmed);
 		// Limit history size
 		if (this.history.length > 100) {
@@ -447,15 +705,12 @@ export class Editor implements Component, Focusable {
 	}
 
 	private isOnFirstVisualLine(): boolean {
-		const visualLines = this.buildVisualLineMap(this.lastWidth);
-		const currentVisualLine = this.findCurrentVisualLine(visualLines);
-		return currentVisualLine === 0;
+		return this.findCurrentVisualLine(this.getVisualLayout(this.lastWidth)) === 0;
 	}
 
 	private isOnLastVisualLine(): boolean {
-		const visualLines = this.buildVisualLineMap(this.lastWidth);
-		const currentVisualLine = this.findCurrentVisualLine(visualLines);
-		return currentVisualLine === visualLines.length - 1;
+		const layout = this.getVisualLayout(this.lastWidth);
+		return this.findCurrentVisualLine(layout) === layout.rows.length - 1;
 	}
 
 	private navigateHistory(direction: 1 | -1): void {
@@ -497,6 +752,8 @@ export class Editor implements Component, Focusable {
 
 	/** Internal setText that doesn't reset history state - used by navigateHistory */
 	private setTextInternal(text: string, cursorPlacement: "start" | "end" = "end"): void {
+		// Replaced text did not come from the completion that removed a trigger (see removedTrigger).
+		this.removedTrigger = undefined;
 		const lines = text.split("\n");
 		this.state.lines = lines.length === 0 ? [""] : lines;
 		this.state.cursorLine = cursorPlacement === "start" ? 0 : this.state.lines.length - 1;
@@ -510,7 +767,8 @@ export class Editor implements Component, Focusable {
 	}
 
 	invalidate(): void {
-		// No cached state to invalidate currently
+		this.visualLayout = undefined;
+		this.renderedText = undefined;
 	}
 
 	protected renderTopBorder(width: number, hiddenLineCount: number): string {
@@ -521,6 +779,57 @@ export class Editor implements Component, Focusable {
 	protected renderBottomBorder(width: number, hiddenLineCount: number): string {
 		const border = hiddenLineCount > 0 ? createScrollBorder("↓", hiddenLineCount, width) : "─".repeat(width);
 		return this.borderColor(border);
+	}
+
+	/**
+	 * The text lines (between the borders) render() drew last without an autocomplete list, and everything they were drawn
+	 * from: the editor's text, cursor and scroll position, width, padding, focus, the terminal's height and the paste IDs.
+	 * While a reply streams in, the editor is drawn on every frame and nothing of this changes: its lines are kept, and only
+	 * the borders, whose colors and status the editor does not own, are drawn again.
+	 */
+	private renderedText?: {
+		width: number;
+		paddingX: number;
+		terminalRows: number;
+		focused: boolean;
+		pasteIds: string;
+		lines: readonly string[];
+		cursorLine: number;
+		cursorCol: number;
+		/** The scroll position the lines were drawn at: render() adjusts it, and it is what it was set to then. */
+		scrollOffset: number;
+		visibleLineCount: number;
+		linesBelow: number;
+		textLines: readonly string[];
+		/** The lines render() returned, with the borders they were returned with. */
+		result: readonly string[];
+	};
+
+	/** Whether the text lines in `known` are what render() would draw now (renderedText). */
+	private isRenderedText(
+		known: NonNullable<Editor["renderedText"]>,
+		width: number,
+		terminalRows: number,
+		pasteIds: string,
+	): boolean {
+		const lines = this.state.lines;
+		if (
+			known.width !== width ||
+			known.paddingX !== this.paddingX ||
+			known.terminalRows !== terminalRows ||
+			known.focused !== this.focused ||
+			known.pasteIds !== pasteIds ||
+			known.cursorLine !== this.state.cursorLine ||
+			known.cursorCol !== this.state.cursorCol ||
+			known.scrollOffset !== this.scrollOffset ||
+			known.lines.length !== lines.length
+		) {
+			return false;
+		}
+		for (let i = 0; i < lines.length; i++) {
+			if (known.lines[i] !== lines[i]) return false;
+		}
+		return true;
 	}
 
 	render(width: number): string[] {
@@ -535,16 +844,35 @@ export class Editor implements Component, Focusable {
 		// Store for cursor navigation (must match wrapping width)
 		this.lastWidth = layoutWidth;
 
+		const terminalRows = this.tui.terminal.rows;
+		const showAutocomplete = Boolean(this.autocompleteState && this.autocompleteList);
+		const known = this.renderedText;
+		if (!showAutocomplete && known !== undefined) {
+			const pasteIds = this.pastes.size === 0 ? "" : [...this.pastes.keys()].join(",");
+			if (this.isRenderedText(known, width, terminalRows, pasteIds)) {
+				this.renderedVisibleLineCount = known.visibleLineCount;
+				this.renderedAutocompleteHeight = 0;
+				const top = this.renderTopBorder(width, this.scrollOffset);
+				const bottom = this.renderBottomBorder(width, known.linesBelow);
+				const result = known.result;
+				if (top === result[0] && bottom === result[result.length - 1]) {
+					return result.slice();
+				}
+				const lines = [top, ...known.textLines, bottom];
+				known.result = lines;
+				return lines.slice();
+			}
+		}
+		this.renderedText = undefined;
+
 		// Layout the text
-		const layoutLines = this.layoutText(layoutWidth);
+		const layout = this.getVisualLayout(layoutWidth);
+		const rowCount = layout.rows.length;
 
 		// Calculate max visible lines: 30% of terminal height, minimum 5 lines
-		const terminalRows = this.tui.terminal.rows;
 		const maxVisibleLines = Math.max(5, Math.floor(terminalRows * 0.3));
 
-		// Find the cursor line index in layoutLines
-		let cursorLineIndex = layoutLines.findIndex((line) => line.hasCursor);
-		if (cursorLineIndex === -1) cursorLineIndex = 0;
+		const cursorLineIndex = this.findCurrentVisualLine(layout);
 
 		// Adjust scroll offset to keep cursor visible
 		if (cursorLineIndex < this.scrollOffset) {
@@ -554,11 +882,16 @@ export class Editor implements Component, Focusable {
 		}
 
 		// Clamp scroll offset to valid range
-		const maxScrollOffset = Math.max(0, layoutLines.length - maxVisibleLines);
+		const maxScrollOffset = Math.max(0, rowCount - maxVisibleLines);
 		this.scrollOffset = Math.max(0, Math.min(this.scrollOffset, maxScrollOffset));
 
-		// Get visible lines slice
-		const visibleLines = layoutLines.slice(this.scrollOffset, this.scrollOffset + maxVisibleLines);
+		// Only the visible rows become layout lines.
+		const visibleLines = this.layoutRows(
+			layout,
+			this.scrollOffset,
+			this.scrollOffset + maxVisibleLines,
+			cursorLineIndex,
+		);
 		this.renderedVisibleLineCount = visibleLines.length;
 
 		const result: string[] = [];
@@ -590,8 +923,7 @@ export class Editor implements Component, Focusable {
 				if (after.length > 0) {
 					// Cursor is on a character (grapheme) - replace it with highlighted version
 					// Get the first grapheme from 'after'
-					const afterGraphemes = [...this.segment(after, "grapheme")];
-					const firstGrapheme = afterGraphemes[0]?.segment || "";
+					const firstGrapheme = this.firstGrapheme(after)?.segment || "";
 					const restAfter = after.slice(firstGrapheme.length);
 					const cursor = renderFakeCursor(firstGrapheme);
 					displayText = before + marker + cursor + restAfter;
@@ -617,8 +949,26 @@ export class Editor implements Component, Focusable {
 		}
 
 		// Render bottom border (with scroll indicator if more content below)
-		const linesBelow = layoutLines.length - (this.scrollOffset + visibleLines.length);
+		const linesBelow = rowCount - (this.scrollOffset + visibleLines.length);
 		result.push(this.renderBottomBorder(width, linesBelow));
+
+		if (!showAutocomplete) {
+			this.renderedText = {
+				width,
+				paddingX: this.paddingX,
+				terminalRows,
+				focused: this.focused,
+				pasteIds: this.pastes.size === 0 ? "" : [...this.pastes.keys()].join(","),
+				lines: this.state.lines.slice(),
+				cursorLine: this.state.cursorLine,
+				cursorCol: this.state.cursorCol,
+				scrollOffset: this.scrollOffset,
+				visibleLineCount: visibleLines.length,
+				linesBelow,
+				textLines: result.slice(1, -1),
+				result: result.slice(),
+			};
+		}
 
 		// Add autocomplete list if active
 		this.renderedAutocompleteHeight = 0;
@@ -663,7 +1013,7 @@ export class Editor implements Component, Focusable {
 		if (event.type !== "click" || event.button !== "left") return undefined;
 		if (event.y <= 0 || event.y > this.renderedVisibleLineCount) return { handled: true, focus: true };
 
-		const visualLines = this.buildVisualLineMap(this.lastWidth);
+		const visualLines = this.getVisualLayout(this.lastWidth).rows;
 		const visualLineIndex = this.scrollOffset + event.y - 1;
 		const visualLine = visualLines[visualLineIndex];
 		if (!visualLine) return { handled: true, focus: true };
@@ -777,51 +1127,15 @@ export class Editor implements Component, Focusable {
 			}
 
 			if (kb.matches(data, "tui.input.tab")) {
-				const selected = this.autocompleteList.getSelectedItem();
-				if (selected && this.autocompleteProvider) {
-					this.pushUndoSnapshot();
-					this.lastAction = null;
-					const result = this.autocompleteProvider.applyCompletion(
-						this.state.lines,
-						this.state.cursorLine,
-						this.state.cursorCol,
-						selected,
-						this.autocompletePrefix,
-					);
-					this.state.lines = result.lines;
-					this.state.cursorLine = result.cursorLine;
-					this.setCursorCol(result.cursorCol);
-					this.cancelAutocomplete();
-					if (this.onChange) this.onChange(this.getText());
-				}
+				if (this.applySelectedCompletion() === "applied" && this.onChange) this.onChange(this.getText());
 				return;
 			}
 
 			if (kb.matches(data, "tui.select.confirm")) {
-				const selected = this.autocompleteList.getSelectedItem();
-				if (selected && this.autocompleteProvider) {
-					this.pushUndoSnapshot();
-					this.lastAction = null;
-					const result = this.autocompleteProvider.applyCompletion(
-						this.state.lines,
-						this.state.cursorLine,
-						this.state.cursorCol,
-						selected,
-						this.autocompletePrefix,
-					);
-					this.state.lines = result.lines;
-					this.state.cursorLine = result.cursorLine;
-					this.setCursorCol(result.cursorCol);
-
-					if (this.autocompletePrefix.startsWith("/")) {
-						this.cancelAutocomplete();
-						// Fall through to submit
-					} else {
-						this.cancelAutocomplete();
-						if (this.onChange) this.onChange(this.getText());
-						return;
-					}
+				if (this.confirmAutocomplete() === "applied") {
+					return;
 				}
+				// "submit" or "none": fall through to submit
 			}
 		}
 
@@ -848,11 +1162,11 @@ export class Editor implements Component, Focusable {
 			this.deleteWordForward();
 			return;
 		}
-		if (kb.matches(data, "tui.editor.deleteCharBackward") || matchesKey(data, "shift+backspace")) {
+		if (kb.matches(data, "tui.editor.deleteCharBackward")) {
 			this.handleBackspace();
 			return;
 		}
-		if (kb.matches(data, "tui.editor.deleteCharForward") || matchesKey(data, "shift+delete")) {
+		if (kb.matches(data, "tui.editor.deleteCharForward")) {
 			this.handleForwardDelete();
 			return;
 		}
@@ -1005,91 +1319,19 @@ export class Editor implements Component, Focusable {
 		}
 	}
 
-	private layoutText(contentWidth: number): LayoutLine[] {
+	/** Layout lines for rows `start` to `end` of `layout`, with the cursor on row `cursorRow`. */
+	private layoutRows(layout: VisualLayout, start: number, end: number, cursorRow: number): LayoutLine[] {
 		const layoutLines: LayoutLine[] = [];
-
-		if (this.state.lines.length === 0 || (this.state.lines.length === 1 && this.state.lines[0] === "")) {
-			// Empty editor
-			layoutLines.push({
-				text: "",
-				hasCursor: true,
-				cursorPos: 0,
-			});
-			return layoutLines;
-		}
-
-		// Process each logical line
-		for (let i = 0; i < this.state.lines.length; i++) {
-			const line = this.state.lines[i] || "";
-			const isCurrentLine = i === this.state.cursorLine;
-			const lineVisibleWidth = visibleWidth(line);
-
-			if (lineVisibleWidth <= contentWidth) {
-				// Line fits in one layout line
-				if (isCurrentLine) {
-					layoutLines.push({
-						text: line,
-						hasCursor: true,
-						cursorPos: this.state.cursorCol,
-					});
-				} else {
-					layoutLines.push({
-						text: line,
-						hasCursor: false,
-					});
-				}
-			} else {
-				// Line needs wrapping - use word-aware wrapping
-				const chunks = wordWrapLine(line, contentWidth, [...this.segment(line, "grapheme")]);
-
-				for (let chunkIndex = 0; chunkIndex < chunks.length; chunkIndex++) {
-					const chunk = chunks[chunkIndex];
-					if (!chunk) continue;
-
-					const cursorPos = this.state.cursorCol;
-					const isLastChunk = chunkIndex === chunks.length - 1;
-
-					// Determine if cursor is in this chunk
-					// For word-wrapped chunks, we need to handle the case where
-					// cursor might be in trimmed whitespace at end of chunk
-					let hasCursorInChunk = false;
-					let adjustedCursorPos = 0;
-
-					if (isCurrentLine) {
-						if (isLastChunk) {
-							// Last chunk: cursor belongs here if >= startIndex
-							hasCursorInChunk = cursorPos >= chunk.startIndex;
-							adjustedCursorPos = cursorPos - chunk.startIndex;
-						} else {
-							// Non-last chunk: cursor belongs here if in range [startIndex, endIndex)
-							// But we need to handle the visual position in the trimmed text
-							hasCursorInChunk = cursorPos >= chunk.startIndex && cursorPos < chunk.endIndex;
-							if (hasCursorInChunk) {
-								adjustedCursorPos = cursorPos - chunk.startIndex;
-								// Clamp to text length (in case cursor was in trimmed whitespace)
-								if (adjustedCursorPos > chunk.text.length) {
-									adjustedCursorPos = chunk.text.length;
-								}
-							}
-						}
-					}
-
-					if (hasCursorInChunk) {
-						layoutLines.push({
-							text: chunk.text,
-							hasCursor: true,
-							cursorPos: adjustedCursorPos,
-						});
-					} else {
-						layoutLines.push({
-							text: chunk.text,
-							hasCursor: false,
-						});
-					}
-				}
+		for (let index = start; index < Math.min(end, layout.rows.length); index++) {
+			const row = layout.rows[index]!;
+			if (index !== cursorRow) {
+				layoutLines.push({ text: row.text, hasCursor: false });
+				continue;
 			}
+			// A cursor column outside the row (a provider may set one past the line end) is drawn at the row edge.
+			const cursorPos = Math.max(0, Math.min(this.state.cursorCol - row.startCol, row.text.length));
+			layoutLines.push({ text: row.text, hasCursor: true, cursorPos });
 		}
-
 		return layoutLines;
 	}
 
@@ -1243,9 +1485,7 @@ export class Editor implements Component, Focusable {
 			}
 			// Auto-trigger for symbol-based completion like @, #, or provider triggers at token boundaries
 			else if (this.autocompleteTriggerCharacters.includes(char)) {
-				const currentLine = this.state.lines[this.state.cursorLine] || "";
-				const textBeforeCursor = currentLine.slice(0, this.state.cursorCol);
-				if (this.autocompleteTriggerPattern.test(textBeforeCursor)) {
+				if (this.isInTriggerContext()) {
 					this.tryTriggerAutocomplete();
 				}
 			}
@@ -1258,7 +1498,7 @@ export class Editor implements Component, Focusable {
 					this.tryTriggerAutocomplete();
 				}
 				// Check if we're in a symbol-based completion context like @, #, or provider triggers
-				else if (this.autocompleteTriggerPattern.test(textBeforeCursor)) {
+				else if (this.isInTriggerContext()) {
 					this.tryTriggerAutocomplete();
 				}
 			}
@@ -1371,11 +1611,20 @@ export class Editor implements Component, Focusable {
 		return this.state.cursorCol > 0 && currentLine[this.state.cursorCol - 1] === "\\";
 	}
 
+	/** Submit the current text the way Enter does: expand paste markers, clear the editor and its undo stack, call onSubmit. */
+	submit(): void {
+		if (this.disableSubmit) return;
+		this.submitValue();
+	}
+
 	private submitValue(): void {
 		this.cancelAutocomplete();
+		this.removedTrigger = undefined;
 		const result = this.expandPasteMarkers(this.state.lines.join("\n")).trim();
 
 		this.state = { lines: [""], cursorLine: 0, cursorCol: 0 };
+		// The layout holds several times the text; a hidden editor would keep it until it renders again.
+		this.visualLayout = undefined;
 		this.pastes.clear();
 		this.pasteCounter = 0;
 		this.exitHistoryBrowsing();
@@ -1399,14 +1648,13 @@ export class Editor implements Component, Focusable {
 			const beforeCursor = line.slice(0, this.state.cursorCol);
 
 			// Find the last grapheme in the text before cursor
-			const graphemes = [...this.segment(beforeCursor, "grapheme")];
-			const lastGrapheme = graphemes[graphemes.length - 1];
+			const lastGrapheme = this.lastGrapheme(beforeCursor)!;
 			const graphemeLength = lastGrapheme ? lastGrapheme.segment.length : 1;
 			const isPastedSegmented = PASTE_MARKER_SINGLE.exec(lastGrapheme.segment);
 
-			if (isPastedSegmented) {
-				// This contains the id part e.g 4 from [paste #4 +123 lines]
-				const targetId = Number(isPastedSegmented[1]);
+			// This contains the id part e.g 4 from [paste #4 +123 lines]
+			const targetId = isPastedSegmented ? Number(isPastedSegmented[1]) : 0;
+			if (isPastedSegmented && this.canDropPasteAndRenumber(targetId)) {
 				this.pastes.delete(targetId);
 				this.pasteCounter--;
 
@@ -1424,7 +1672,7 @@ export class Editor implements Component, Focusable {
 					line.replace(PASTE_MARKER_REGEX, (fullMatch, idGroup, suffixGroup) => {
 						const x = Number(idGroup);
 						if (x <= targetId) return fullMatch;
-						return `[paste #${x - 1}${suffixGroup}]`;
+						return `[paste #${x - 1}${suffixGroup ?? ""}]`;
 					}),
 				);
 			}
@@ -1466,10 +1714,33 @@ export class Editor implements Component, Focusable {
 				this.tryTriggerAutocomplete();
 			}
 			// Symbol-based completion context like @, #, or provider triggers
-			else if (this.autocompleteTriggerPattern.test(textBeforeCursor)) {
+			else if (this.isInTriggerContext()) {
 				this.tryTriggerAutocomplete();
 			}
 		}
+	}
+
+	/**
+	 * Whether deleting the one marker for `pasteId` may drop its registry entry and renumber the higher ids.
+	 * Upstream #10351: a duplicated marker (a yank of a killed marker) or a marker in the kill ring still refers
+	 * to the entry, and renumbering would point kill-ring markers with higher ids at the wrong paste. In those
+	 * cases the registry stays as it is; it is cleared when the draft is submitted.
+	 */
+	private canDropPasteAndRenumber(pasteId: number): boolean {
+		let markersInText = 0;
+		for (const line of this.state.lines) {
+			if (!line.includes("[paste #")) continue;
+			for (const match of line.matchAll(PASTE_MARKER_REGEX)) {
+				if (Number(match[1]) === pasteId && ++markersInText > 1) return false;
+			}
+		}
+		return !this.killRing.some((entry) => {
+			if (!entry.includes("[paste #")) return false;
+			for (const match of entry.matchAll(PASTE_MARKER_REGEX)) {
+				if (Number(match[1]) >= pasteId) return true;
+			}
+			return false;
+		});
 	}
 
 	/**
@@ -1486,11 +1757,8 @@ export class Editor implements Component, Focusable {
 	 * Move cursor to a target visual line, applying sticky column logic.
 	 * Shared by moveCursor() and pageScroll().
 	 */
-	private moveToVisualLine(
-		visualLines: Array<{ logicalLine: number; startCol: number; length: number }>,
-		currentVisualLine: number,
-		targetVisualLine: number,
-	): void {
+	private moveToVisualLine(layout: VisualLayout, currentVisualLine: number, targetVisualLine: number): void {
+		const visualLines = layout.rows;
 		const currentVL = visualLines[currentVisualLine];
 		const targetVL = visualLines[targetVisualLine];
 		if (!(currentVL && targetVL)) return;
@@ -1500,7 +1768,7 @@ export class Editor implements Component, Focusable {
 		// column even after a resize reshuffles VLs.
 		let currentVisualCol: number;
 		if (this.snappedFromCursorCol !== null) {
-			const vlIndex = this.findVisualLineAt(visualLines, currentVL.logicalLine, this.snappedFromCursorCol);
+			const vlIndex = this.findVisualLineAt(layout, currentVL.logicalLine, this.snappedFromCursorCol);
 			currentVisualCol = this.snappedFromCursorCol - visualLines[vlIndex].startCol;
 		} else {
 			currentVisualCol = this.state.cursorCol - currentVL.startCol;
@@ -1528,40 +1796,37 @@ export class Editor implements Component, Focusable {
 		// Snap cursor to atomic segment boundary (e.g. paste markers)
 		// so the cursor never lands in the middle of a multi-grapheme unit.
 		// Single-grapheme segments don't need snapping.
-		const segments = [...this.segment(logicalLine, "grapheme")];
-		for (const seg of segments) {
-			if (seg.index > this.state.cursorCol) break;
-			if (seg.segment.length <= 1) continue;
-			if (this.state.cursorCol < seg.index + seg.segment.length) {
-				const isContinuation = seg.index < targetVL.startCol;
-				const isMovingDown = targetVisualLine > currentVisualLine;
+		// (Only the grapheme that contains the cursor column can need it.)
+		const seg = this.graphemeContaining(logicalLine, this.state.cursorCol);
+		if (seg && seg.segment.length > 1) {
+			const isContinuation = seg.index < targetVL.startCol;
+			const isMovingDown = targetVisualLine > currentVisualLine;
 
-				if (isContinuation && isMovingDown) {
-					// The segment started on a previous visual line, and we
-					// already visited it on the way down. Skip all remaining
-					// continuation VLs and land on the first VL past it.
-					const segEnd = seg.index + seg.segment.length;
-					let next = targetVisualLine + 1;
-					while (
-						next < visualLines.length &&
-						visualLines[next].logicalLine === targetVL.logicalLine &&
-						visualLines[next].startCol < segEnd
-					) {
-						next++;
-					}
-					if (next < visualLines.length) {
-						this.moveToVisualLine(visualLines, currentVisualLine, next);
-						return;
-					}
+			if (isContinuation && isMovingDown) {
+				// The segment started on a previous visual line, and we
+				// already visited it on the way down. Skip all remaining
+				// continuation VLs and land on the first VL past it.
+				const segEnd = seg.index + seg.segment.length;
+				let next = targetVisualLine + 1;
+				while (
+					next < visualLines.length &&
+					visualLines[next].logicalLine === targetVL.logicalLine &&
+					visualLines[next].startCol < segEnd
+				) {
+					next++;
 				}
-
-				// Snap to the start of the segment so it gets highlighted.
-				// Store the pre-snap position so the next vertical move can
-				// resolve it to the correct visual column.
-				this.snappedFromCursorCol = this.state.cursorCol;
-				this.state.cursorCol = seg.index;
-				return;
+				if (next < visualLines.length) {
+					this.moveToVisualLine(layout, currentVisualLine, next);
+					return;
+				}
 			}
+
+			// Snap to the start of the segment so it gets highlighted.
+			// Store the pre-snap position so the next vertical move can
+			// resolve it to the correct visual column.
+			this.snappedFromCursorCol = this.state.cursorCol;
+			this.state.cursorCol = seg.index;
+			return;
 		}
 
 		// No snap occurred – we moved out of the atomic segment.
@@ -1799,8 +2064,7 @@ export class Editor implements Component, Focusable {
 			const afterCursor = currentLine.slice(this.state.cursorCol);
 
 			// Find the first grapheme at cursor
-			const graphemes = [...this.segment(afterCursor, "grapheme")];
-			const firstGrapheme = graphemes[0];
+			const firstGrapheme = this.firstGrapheme(afterCursor);
 			const graphemeLength = firstGrapheme ? firstGrapheme.segment.length : 1;
 
 			const before = currentLine.slice(0, this.state.cursorCol);
@@ -1830,87 +2094,95 @@ export class Editor implements Component, Focusable {
 				this.tryTriggerAutocomplete();
 			}
 			// Symbol-based completion context like @, #, or provider triggers
-			else if (this.autocompleteTriggerPattern.test(textBeforeCursor)) {
+			else if (this.isInTriggerContext()) {
 				this.tryTriggerAutocomplete();
 			}
 		}
 	}
 
 	/**
-	 * Build a mapping from visual lines to logical positions.
-	 * Returns an array where each element represents a visual line with:
-	 * - logicalLine: index into this.state.lines
-	 * - startCol: starting column in the logical line
-	 * - length: length of this visual line segment
+	 * The visual rows of the text at `width`. The last layout is returned while the text, width and paste ids are
+	 * unchanged; otherwise it is rebuilt, wrapping only logical lines whose text it has not wrapped before.
 	 */
-	private buildVisualLineMap(width: number): Array<{ logicalLine: number; startCol: number; length: number }> {
-		const visualLines: Array<{ logicalLine: number; startCol: number; length: number }> = [];
+	private getVisualLayout(width: number): VisualLayout {
+		// An editor without lines shows one empty row, like an empty line.
+		const lines = this.state.lines.length > 0 ? this.state.lines : [""];
+		const pasteIds = this.validPasteIds();
+		const previous = this.visualLayout;
+		const reusable =
+			previous?.width === width &&
+			previous.pasteIds.size === pasteIds.size &&
+			[...pasteIds].every((id) => previous.pasteIds.has(id));
+		if (reusable && previous.lines.length === lines.length && previous.lines.every((line, i) => line === lines[i])) {
+			return previous;
+		}
 
-		for (let i = 0; i < this.state.lines.length; i++) {
-			const line = this.state.lines[i] || "";
-			const lineVisWidth = visibleWidth(line);
-			if (line.length === 0) {
-				// Empty line still takes one visual line
-				visualLines.push({ logicalLine: i, startCol: 0, length: 0 });
-			} else if (lineVisWidth <= width) {
-				visualLines.push({ logicalLine: i, startCol: 0, length: line.length });
-			} else {
-				// Line needs wrapping - use word-aware wrapping
-				const chunks = wordWrapLine(line, width, [...this.segment(line, "grapheme")]);
-				for (const chunk of chunks) {
-					visualLines.push({
-						logicalLine: i,
-						startCol: chunk.startIndex,
-						length: chunk.endIndex - chunk.startIndex,
-					});
-				}
+		const chunks = new Map<string, TextChunk[]>();
+		const rows: VisualLine[] = [];
+		const firstRows: number[] = [];
+		for (let i = 0; i < lines.length; i++) {
+			const line = lines[i] || "";
+			let lineChunks = chunks.get(line) ?? (reusable ? previous.chunks.get(line) : undefined);
+			if (!lineChunks) {
+				// A line that fits is one row; only longer lines are wrapped. A line of standalone characters without paste
+				// markers wraps the same from its plain graphemes, which wordWrapStandaloneLine() does without segmenting it.
+				const standaloneWidth = this.hasNoPasteMarkers(line) ? standaloneTextWidth(line) : -1;
+				lineChunks =
+					editorLineWidth(line) <= width
+						? [{ text: line, startIndex: 0, endIndex: line.length }]
+						: canWrapStandalone(line, standaloneWidth, width)
+							? wordWrapStandaloneLine(line, width, standaloneWidth)
+							: wordWrapLine(line, width, [...this.segment(line, "grapheme")]);
+			}
+			chunks.set(line, lineChunks);
+			firstRows.push(rows.length);
+			for (const chunk of lineChunks) {
+				rows.push({
+					logicalLine: i,
+					startCol: chunk.startIndex,
+					length: chunk.endIndex - chunk.startIndex,
+					text: chunk.text,
+				});
 			}
 		}
 
-		return visualLines;
+		this.visualLayout = { width, lines: [...lines], pasteIds, chunks, rows, firstRows };
+		return this.visualLayout;
 	}
 
 	/**
 	 * Find the visual line index that contains the given logical position.
 	 */
-	private findVisualLineAt(
-		visualLines: Array<{ logicalLine: number; startCol: number; length: number }>,
-		line: number,
-		col: number,
-	): number {
-		for (let i = 0; i < visualLines.length; i++) {
-			const vl = visualLines[i];
-			if (!vl || vl.logicalLine !== line) continue;
-			const offset = col - vl.startCol;
-			// Cursor is in this segment if it's within range. For the last
-			// segment of a logical line, cursor can be at length (end position)
-			const isLastSegmentOfLine = i === visualLines.length - 1 || visualLines[i + 1]?.logicalLine !== vl.logicalLine;
-			if (offset >= 0 && (offset < vl.length || (isLastSegmentOfLine && offset === vl.length))) {
-				return i;
-			}
-		}
-		return visualLines.length - 1;
+	private findVisualLineAt(layout: VisualLayout, line: number, col: number): number {
+		const visualLines = layout.rows;
+		const first = layout.firstRows[line];
+		if (first === undefined) return visualLines.length - 1;
+		// Rows of a line are contiguous: a row holds the columns from its start to the next row's start, and the last
+		// row also holds the end of the line. A column past the end (an autocomplete provider may return one) stays
+		// on the line's last row.
+		let row = first;
+		while (visualLines[row + 1]?.logicalLine === line && visualLines[row + 1]!.startCol <= col) row++;
+		return row;
 	}
 
 	/**
 	 * Find the visual line index for the current cursor position.
 	 */
-	private findCurrentVisualLine(
-		visualLines: Array<{ logicalLine: number; startCol: number; length: number }>,
-	): number {
-		return this.findVisualLineAt(visualLines, this.state.cursorLine, this.state.cursorCol);
+	private findCurrentVisualLine(layout: VisualLayout): number {
+		return this.findVisualLineAt(layout, this.state.cursorLine, this.state.cursorCol);
 	}
 
 	private moveCursor(deltaLine: number, deltaCol: number): void {
 		this.lastAction = null;
-		const visualLines = this.buildVisualLineMap(this.lastWidth);
-		const currentVisualLine = this.findCurrentVisualLine(visualLines);
+		const layout = this.getVisualLayout(this.lastWidth);
+		const visualLines = layout.rows;
+		const currentVisualLine = this.findCurrentVisualLine(layout);
 
 		if (deltaLine !== 0) {
 			const targetVisualLine = currentVisualLine + deltaLine;
 
 			if (targetVisualLine >= 0 && targetVisualLine < visualLines.length) {
-				this.moveToVisualLine(visualLines, currentVisualLine, targetVisualLine);
+				this.moveToVisualLine(layout, currentVisualLine, targetVisualLine);
 			}
 		}
 
@@ -1921,8 +2193,7 @@ export class Editor implements Component, Focusable {
 				// Moving right - move by one grapheme (handles emojis, combining characters, etc.)
 				if (this.state.cursorCol < currentLine.length) {
 					const afterCursor = currentLine.slice(this.state.cursorCol);
-					const graphemes = [...this.segment(afterCursor, "grapheme")];
-					const firstGrapheme = graphemes[0];
+					const firstGrapheme = this.firstGrapheme(afterCursor);
 					this.setCursorCol(this.state.cursorCol + (firstGrapheme ? firstGrapheme.segment.length : 1));
 				} else if (this.state.cursorLine < this.state.lines.length - 1) {
 					// Wrap to start of next logical line
@@ -1939,8 +2210,7 @@ export class Editor implements Component, Focusable {
 				// Moving left - move by one grapheme (handles emojis, combining characters, etc.)
 				if (this.state.cursorCol > 0) {
 					const beforeCursor = currentLine.slice(0, this.state.cursorCol);
-					const graphemes = [...this.segment(beforeCursor, "grapheme")];
-					const lastGrapheme = graphemes[graphemes.length - 1];
+					const lastGrapheme = this.lastGrapheme(beforeCursor);
 					this.setCursorCol(this.state.cursorCol - (lastGrapheme ? lastGrapheme.segment.length : 1));
 				} else if (this.state.cursorLine > 0) {
 					// Wrap to end of previous logical line
@@ -1973,11 +2243,11 @@ export class Editor implements Component, Focusable {
 		const terminalRows = this.tui.terminal.rows;
 		const pageSize = Math.max(5, Math.floor(terminalRows * 0.3));
 
-		const visualLines = this.buildVisualLineMap(this.lastWidth);
-		const currentVisualLine = this.findCurrentVisualLine(visualLines);
-		const targetVisualLine = Math.max(0, Math.min(visualLines.length - 1, currentVisualLine + direction * pageSize));
+		const layout = this.getVisualLayout(this.lastWidth);
+		const currentVisualLine = this.findCurrentVisualLine(layout);
+		const targetVisualLine = Math.max(0, Math.min(layout.rows.length - 1, currentVisualLine + direction * pageSize));
 
-		this.moveToVisualLine(visualLines, currentVisualLine, targetVisualLine);
+		this.moveToVisualLine(layout, currentVisualLine, targetVisualLine);
 	}
 
 	private moveWordBackwards(): void {
@@ -2131,6 +2401,7 @@ export class Editor implements Component, Focusable {
 		this.exitHistoryBrowsing();
 		const snapshot = this.undoStack.pop();
 		if (!snapshot) return;
+		this.removedTrigger = undefined;
 		Object.assign(this.state, snapshot.state);
 		this.pastes = snapshot.pastes;
 		this.pasteCounter = snapshot.pasteCounter;
@@ -2209,8 +2480,26 @@ export class Editor implements Component, Focusable {
 		return beforeCursor.trim() === "" || beforeCursor.trim() === "/";
 	}
 
+	/**
+	 * autocompleteTriggerPattern.test(textBeforeCursor). Every match has a trigger character (`@"` included), so text
+	 * without one is not tested: the anchored pattern is tried at each separator of the text, O(line) per keystroke.
+	 */
+	private matchesAutocompleteTrigger(textBeforeCursor: string): boolean {
+		const triggerCharacters = this.autocompleteTriggerCharacters;
+		for (let i = 0; i < triggerCharacters.length; i++) {
+			if (textBeforeCursor.includes(triggerCharacters[i]!))
+				return this.autocompleteTriggerPattern.test(textBeforeCursor);
+		}
+		return false;
+	}
+
 	private isInSlashCommandContext(textBeforeCursor: string): boolean {
 		return this.isSlashMenuAllowed() && textBeforeCursor.trimStart().startsWith("/");
+	}
+
+	// A slash command name is being typed: "/mo", not "/model cla" or "/open /tm".
+	private isInSlashCommandNameContext(textBeforeCursor: string): boolean {
+		return this.isInSlashCommandContext(textBeforeCursor) && !textBeforeCursor.trimStart().includes(" ");
 	}
 
 	// Autocomplete methods
@@ -2251,18 +2540,8 @@ export class Editor implements Component, Focusable {
 		const list = new SelectList(items, this.autocompleteMaxVisible, this.theme.selectList, layout);
 		list.onSelect = (selected) => {
 			if (!this.autocompleteProvider) return;
-			this.pushUndoSnapshot();
-			this.lastAction = null;
-			const result = this.autocompleteProvider.applyCompletion(
-				this.state.lines,
-				this.state.cursorLine,
-				this.state.cursorCol,
-				selected,
-				this.autocompletePrefix,
-			);
-			this.state.lines = result.lines;
-			this.state.cursorLine = result.cursorLine;
-			this.setCursorCol(result.cursorCol);
+			const prefix = this.currentAutocompletePrefix();
+			if (prefix !== undefined) this.insertCompletion(selected, prefix);
 			this.cancelAutocomplete();
 			this.onChange?.(this.getText());
 		};
@@ -2276,10 +2555,7 @@ export class Editor implements Component, Focusable {
 	private handleTabCompletion(): void {
 		if (!this.autocompleteProvider) return;
 
-		const currentLine = this.state.lines[this.state.cursorLine] || "";
-		const beforeCursor = currentLine.slice(0, this.state.cursorCol);
-
-		if (this.isInSlashCommandContext(beforeCursor) && !beforeCursor.trimStart().includes(" ")) {
+		if (this.isInSlashCommandNameContext(this.completionTextBeforeCursor())) {
 			this.handleSlashCommandCompletion();
 		} else {
 			this.forceFileAutocomplete(true);
@@ -2298,13 +2574,10 @@ export class Editor implements Component, Focusable {
 		if (!this.autocompleteProvider) return;
 
 		if (options.force) {
+			const view = this.completionView();
 			const shouldTrigger =
 				!this.autocompleteProvider.shouldTriggerFileCompletion ||
-				this.autocompleteProvider.shouldTriggerFileCompletion(
-					this.state.lines,
-					this.state.cursorLine,
-					this.state.cursorCol,
-				);
+				this.autocompleteProvider.shouldTriggerFileCompletion(view.lines, this.state.cursorLine, view.cursorCol);
 			if (!shouldTrigger) {
 				return;
 			}
@@ -2331,6 +2604,8 @@ export class Editor implements Component, Focusable {
 	): Promise<void> {
 		const previousTask = this.autocompleteRequestTask;
 		this.autocompleteRequestTask = (async () => {
+			// upstream #12566: this task never rejects (see the catch below), so one failed request cannot stop
+			// the requests chained after it.
 			await previousTask;
 			if (startToken !== this.autocompleteStartToken || !this.autocompleteProvider) {
 				return;
@@ -2343,7 +2618,18 @@ export class Editor implements Component, Focusable {
 			const snapshotLine = this.state.cursorLine;
 			const snapshotCol = this.state.cursorCol;
 
-			await this.runAutocompleteRequest(requestId, controller, snapshotText, snapshotLine, snapshotCol, options);
+			try {
+				await this.runAutocompleteRequest(requestId, controller, snapshotText, snapshotLine, snapshotCol, options);
+			} catch {
+				// upstream #12566: a provider that rejects or throws (getSuggestions, getArgumentCompletions,
+				// applyCompletion) means "no suggestions". Requests are started with `void`, so a rejection here would
+				// be unhandled, and the Bun runtime ends the process on an unhandled rejection.
+				if (this.isAutocompleteRequestCurrent(requestId, controller, snapshotText, snapshotLine, snapshotCol)) {
+					this.autocompleteAbort = undefined;
+					this.cancelAutocomplete();
+					this.tui.requestRender();
+				}
+			}
 		})();
 		await this.autocompleteRequestTask;
 	}
@@ -2366,9 +2652,102 @@ export class Editor implements Component, Focusable {
 			return 0;
 		}
 
-		const currentLine = this.state.lines[this.state.cursorLine] || "";
-		const textBeforeCursor = currentLine.slice(0, this.state.cursorCol);
-		return this.autocompleteDebouncePattern.test(textBeforeCursor) ? ATTACHMENT_AUTOCOMPLETE_DEBOUNCE_MS : 0;
+		return this.autocompleteDebouncePattern.test(this.completionTextBeforeCursor())
+			? ATTACHMENT_AUTOCOMPLETE_DEBOUNCE_MS
+			: 0;
+	}
+
+	/** True when the text before the cursor, with a removed trigger back in place, continues a symbol-based completion. */
+	private isInTriggerContext(): boolean {
+		return this.matchesAutocompleteTrigger(this.completionTextBeforeCursor());
+	}
+
+	/** The text before the cursor as the provider sees it (completionView): every completion decision reads this. */
+	private completionTextBeforeCursor(): string {
+		const view = this.completionView();
+		return (view.lines[this.state.cursorLine] ?? "").slice(0, view.cursorCol);
+	}
+
+	/**
+	 * The lines and cursor column the provider sees: the editor's own, or, while the cursor is still in the token of a
+	 * removed trigger, with that trigger back in place, so the provider sees the text it completed and continues there.
+	 * Forgets the trigger once the token changed (an edit before it, the inserted text shortened, the cursor elsewhere).
+	 */
+	private completionView(): { lines: string[]; cursorCol: number; trigger?: RemovedTrigger } {
+		const { lines, cursorLine, cursorCol } = this.state;
+		const trigger = this.removedTrigger;
+		if (!trigger) return { lines, cursorCol };
+		const line = lines[cursorLine] ?? "";
+		const token = line.slice(trigger.col, cursorCol);
+		if (
+			trigger.line !== cursorLine ||
+			cursorCol < trigger.col ||
+			!line.startsWith(trigger.before) ||
+			!token.startsWith(trigger.inserted) ||
+			!removedTriggerTokenRegex.test(token)
+		) {
+			this.removedTrigger = undefined;
+			return { lines, cursorCol };
+		}
+		const viewLines = [...lines];
+		viewLines[cursorLine] = trigger.before + trigger.trigger + line.slice(trigger.col);
+		return { lines: viewLines, cursorCol: cursorCol + trigger.trigger.length, trigger };
+	}
+
+	/**
+	 * Applies a completion item to the editor's text, given the `prefix` it replaces before the cursor. The provider
+	 * works on completionView, so the editor maps its result back: a trigger the view put back that the provider left in
+	 * place is removed again, and the item's own `trigger` (the `@` of a file search) is removed and remembered, so the
+	 * text holds the plain value and completion still continues in it (completionView), e.g. inside an accepted
+	 * directory.
+	 */
+	private insertCompletion(item: AutocompleteItem, prefix: string): void {
+		if (!this.autocompleteProvider) return;
+		this.pushUndoSnapshot();
+		this.lastAction = null;
+		const view = this.completionView();
+		const cursorLine = this.state.cursorLine;
+		const result = this.autocompleteProvider.applyCompletion(view.lines, cursorLine, view.cursorCol, item, prefix);
+		this.state.lines = result.lines;
+		this.state.cursorLine = result.cursorLine;
+		this.setCursorCol(result.cursorCol);
+		this.removedTrigger = undefined;
+
+		// The provider replaces `prefix` before the cursor and keeps the rest of the line; a provider that rewrote more
+		// leaves the editor nothing it can map back.
+		let start = view.cursorCol - prefix.length;
+		let line = result.lines[cursorLine] ?? "";
+		let cursorCol = result.cursorCol;
+		if (result.cursorLine !== cursorLine || start < 0 || !line.startsWith(view.lines[cursorLine]!.slice(0, start))) {
+			return;
+		}
+		// A trigger the view put back before the replaced range is the editor's own, still in the provider's result.
+		const shown = view.trigger;
+		if (shown && shown.col < start) {
+			line = line.slice(0, shown.col) + line.slice(shown.col + shown.trigger.length);
+			start -= shown.trigger.length;
+			cursorCol -= shown.trigger.length;
+		}
+		const trigger = item.trigger;
+		if (
+			trigger &&
+			item.value.startsWith(trigger) &&
+			line.startsWith(trigger, start) &&
+			cursorCol >= start + trigger.length
+		) {
+			line = line.slice(0, start) + line.slice(start + trigger.length);
+			cursorCol -= trigger.length;
+			this.removedTrigger = {
+				trigger,
+				line: cursorLine,
+				col: start,
+				before: line.slice(0, start),
+				// Without the space after a file, so a backspace back into it continues the completion as before.
+				inserted: line.slice(start, Math.min(cursorCol, start + item.value.length - trigger.length)),
+			};
+		}
+		this.state.lines[cursorLine] = line;
+		this.setCursorCol(cursorCol);
 	}
 
 	private async runAutocompleteRequest(
@@ -2381,11 +2760,15 @@ export class Editor implements Component, Focusable {
 	): Promise<void> {
 		if (!this.autocompleteProvider) return;
 
+		const view = this.completionView();
 		const suggestions = await this.autocompleteProvider.getSuggestions(
-			this.state.lines,
+			view.lines,
 			this.state.cursorLine,
-			this.state.cursorCol,
-			{ signal: controller.signal, force: options.force },
+			view.cursorCol,
+			{
+				signal: controller.signal,
+				force: options.force,
+			},
 		);
 
 		if (!this.isAutocompleteRequestCurrent(requestId, controller, snapshotText, snapshotLine, snapshotCol)) {
@@ -2401,19 +2784,7 @@ export class Editor implements Component, Focusable {
 		}
 
 		if (options.force && options.explicitTab && suggestions.items.length === 1) {
-			const item = suggestions.items[0]!;
-			this.pushUndoSnapshot();
-			this.lastAction = null;
-			const result = this.autocompleteProvider.applyCompletion(
-				this.state.lines,
-				this.state.cursorLine,
-				this.state.cursorCol,
-				item,
-				suggestions.prefix,
-			);
-			this.state.lines = result.lines;
-			this.state.cursorLine = result.cursorLine;
-			this.setCursorCol(result.cursorCol);
+			this.insertCompletion(suggestions.items[0]!, suggestions.prefix);
 			if (this.onChange) this.onChange(this.getText());
 			this.tui.requestRender();
 			return;
@@ -2441,6 +2812,16 @@ export class Editor implements Component, Focusable {
 
 	private applyAutocompleteSuggestions(suggestions: AutocompleteSuggestions, state: "regular" | "force"): void {
 		this.autocompletePrefix = suggestions.prefix;
+		const view = this.completionView();
+		const line = view.lines[this.state.cursorLine] ?? "";
+		const start = view.cursorCol - suggestions.prefix.length;
+		this.autocompleteToken = {
+			line: this.state.cursorLine,
+			start,
+			before: line.slice(0, start),
+			text: line.slice(start, view.cursorCol),
+			prefix: suggestions.prefix,
+		};
 		this.autocompleteList = this.createAutocompleteList(suggestions.prefix, suggestions.items);
 
 		const bestMatchIndex = this.getBestAutocompleteMatchIndex(suggestions.items, suggestions.prefix);
@@ -2465,11 +2846,74 @@ export class Editor implements Component, Focusable {
 		this.autocompleteState = null;
 		this.autocompleteList = undefined;
 		this.autocompletePrefix = "";
+		this.autocompleteToken = undefined;
+	}
+
+	/**
+	 * The prefix to apply the open list's item with: the list was computed for a token, and the text may have changed
+	 * since (a key typed before the refreshed list arrived). The item replaces that token as it is now; with the stale
+	 * prefix the provider would replace the wrong range (and a trigger put back by completionView would stay in the text).
+	 * Undefined when the cursor left the token or the text before it changed.
+	 */
+	private currentAutocompletePrefix(): string | undefined {
+		const token = this.autocompleteToken;
+		if (!token || token.start < 0 || this.state.cursorLine !== token.line) return undefined;
+		const view = this.completionView();
+		const line = view.lines[token.line] ?? "";
+		if (view.cursorCol < token.start || !line.startsWith(token.before)) return undefined;
+		const text = line.slice(token.start, view.cursorCol);
+		return text === token.text ? token.prefix : text;
 	}
 
 	private cancelAutocomplete(): void {
 		this.cancelAutocompleteRequest();
 		this.clearAutocompleteUi();
+	}
+
+	/**
+	 * Apply the currently selected autocomplete suggestion.
+	 * Returns "none" if no completion was applied, "applied" if inserted without submitting,
+	 * or "submit" if a slash command name was completed and should be submitted.
+	 */
+	protected confirmAutocomplete(): "none" | "applied" | "submit" {
+		// Enter runs a slash command only from the command-name menu. Path and argument menus can also have a
+		// "/" prefix ("look at /tmp/fi", "/open /tm"), so the prefix alone does not identify the menu. Read the
+		// context before applying the completion: the completed "/model " already contains a space.
+		const submitsCommand =
+			this.autocompletePrefix.startsWith("/") && this.isInSlashCommandNameContext(this.completionTextBeforeCursor());
+		const applied = this.applySelectedCompletion();
+		if (applied === "none") {
+			return "none";
+		}
+		// A stale list closed without a change: Enter is used up, the prompt is not sent.
+		if (applied === "stale") {
+			return "applied";
+		}
+
+		if (submitsCommand) {
+			return "submit";
+		}
+		if (this.onChange) this.onChange(this.getText());
+		return "applied";
+	}
+
+	/**
+	 * Insert the selected autocomplete suggestion and close the menu. Returns "none" if nothing was selected, "stale" if
+	 * the list no longer fits the text (closed without a change, see currentAutocompletePrefix).
+	 */
+	private applySelectedCompletion(): "applied" | "stale" | "none" {
+		if (!this.autocompleteState || !this.autocompleteList || !this.autocompleteProvider) {
+			return "none";
+		}
+		const selected = this.autocompleteList.getSelectedItem();
+		if (!selected) {
+			return "none";
+		}
+
+		const prefix = this.currentAutocompletePrefix();
+		if (prefix !== undefined) this.insertCompletion(selected, prefix);
+		this.cancelAutocomplete();
+		return prefix === undefined ? "stale" : "applied";
 	}
 
 	public isShowingAutocomplete(): boolean {

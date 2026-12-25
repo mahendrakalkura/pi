@@ -103,19 +103,19 @@ export interface GenerateBranchSummaryOptions {
 /**
  * Collect entries that should be summarized when navigating from one position to another.
  *
- * Walks from oldLeafId back to the common ancestor with targetId, collecting entries
+ * Walks from oldLeafId back to the common ancestor with newLeafId, collecting entries
  * along the way. Does NOT stop at compaction boundaries - those are included and their
  * summaries become context.
  *
  * @param session - Session manager (read-only access)
  * @param oldLeafId - Current position (where we're navigating from)
- * @param targetId - Target position (where we're navigating to)
+ * @param newLeafId - New leaf position (where we're navigating to), or null for the root
  * @returns Entries to summarize and the common ancestor
  */
 export function collectEntriesForBranchSummary(
 	session: ReadonlySessionManager,
 	oldLeafId: string | null,
-	targetId: string,
+	newLeafId: string | null,
 ): CollectEntriesResult {
 	// If no old position, nothing to summarize
 	if (!oldLeafId) {
@@ -123,31 +123,24 @@ export function collectEntriesForBranchSummary(
 	}
 
 	// Find common ancestor (deepest node that's on both paths)
-	const oldPath = new Set(session.getBranch(oldLeafId).map((e) => e.id));
-	const targetPath = session.getBranch(targetId);
+	const oldBranch = session.getBranch(oldLeafId);
+	const oldPath = new Set(oldBranch.map((e) => e.id));
+	// getBranch(undefined) would return the current branch, so the root has an empty path.
+	const newLeafPath = newLeafId === null ? [] : session.getBranch(newLeafId);
 
-	// targetPath is root-first, so iterate backwards to find deepest common ancestor
+	// newLeafPath is root-first, so iterate backwards to find deepest common ancestor
 	let commonAncestorId: string | null = null;
-	for (let i = targetPath.length - 1; i >= 0; i--) {
-		if (oldPath.has(targetPath[i].id)) {
-			commonAncestorId = targetPath[i].id;
+	for (let i = newLeafPath.length - 1; i >= 0; i--) {
+		if (oldPath.has(newLeafPath[i].id)) {
+			commonAncestorId = newLeafPath[i].id;
 			break;
 		}
 	}
 
-	// Collect entries from old leaf back to common ancestor
-	const entries: SessionEntry[] = [];
-	let current: string | null = oldLeafId;
-
-	while (current && current !== commonAncestorId) {
-		const entry = session.getEntry(current);
-		if (!entry) break;
-		entries.push(entry);
-		current = entry.parentId;
-	}
-
-	// Reverse to get chronological order
-	entries.reverse();
+	// Entries of the old branch after the common ancestor, in chronological order. (Taken from the branch rather than
+	// by following parent links again: getBranch() cuts parent links that form a cycle in a damaged file.)
+	const start = commonAncestorId === null ? 0 : oldBranch.findIndex((e) => e.id === commonAncestorId) + 1;
+	const entries = oldBranch.slice(start);
 
 	return { entries, commonAncestorId };
 }
@@ -204,6 +197,8 @@ export function prepareBranchEntries(entries: SessionEntry[], tokenBudget: numbe
 	const messages: AgentMessage[] = [];
 	const fileOps = createFileOps();
 	let totalTokens = 0;
+	// Messages whose file operations are recorded, newest first
+	const visited: AgentMessage[] = [];
 
 	// First pass: collect file ops from ALL entries (even if they don't fit in token budget)
 	// This ensures we capture cumulative file tracking from nested branch summaries
@@ -235,8 +230,7 @@ export function prepareBranchEntries(entries: SessionEntry[], tokenBudget: numbe
 		const message = getMessageFromEntry(entry, edits.get(entry.id));
 		if (!message) continue;
 
-		// Extract file ops from assistant messages (tool calls)
-		extractFileOpsFromMessage(message, fileOps);
+		visited.push(message);
 
 		const tokens = estimateTokens(message);
 
@@ -245,7 +239,7 @@ export function prepareBranchEntries(entries: SessionEntry[], tokenBudget: numbe
 			// If this is a summary entry, try to fit it anyway as it's important context
 			if (entry.type === "compaction" || entry.type === "branch_summary") {
 				if (totalTokens < tokenBudget * 0.9) {
-					messages.unshift(message);
+					messages.push(message);
 					totalTokens += tokens;
 				}
 			}
@@ -253,8 +247,14 @@ export function prepareBranchEntries(entries: SessionEntry[], tokenBudget: numbe
 			break;
 		}
 
-		messages.unshift(message);
+		messages.push(message);
 		totalTokens += tokens;
+	}
+	messages.reverse();
+
+	// Extract file ops from tool calls oldest first, so the newest touch of a path counts as its most recent.
+	for (let i = visited.length - 1; i >= 0; i--) {
+		extractFileOpsFromMessage(visited[i], fileOps);
 	}
 
 	return { messages, fileOps, totalTokens };
@@ -386,8 +386,8 @@ export async function generateBranchSummary(
 	summary = BRANCH_SUMMARY_PREAMBLE + summary;
 
 	// Compute file lists and append to summary
-	const { readFiles, modifiedFiles } = computeFileLists(fileOps);
-	summary += formatFileOperations(readFiles, modifiedFiles);
+	const { readFiles, modifiedFiles, omittedReadFiles, omittedModifiedFiles } = computeFileLists(fileOps);
+	summary += formatFileOperations(readFiles, modifiedFiles, omittedReadFiles, omittedModifiedFiles);
 
 	return {
 		summary: summary || "No summary generated",

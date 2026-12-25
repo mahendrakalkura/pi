@@ -45,9 +45,88 @@ describe("system prompt updates", () => {
 			const head = harness.session.messages[0];
 			if (head?.role !== "system") throw new Error("expected system message");
 			expect(head.content).toBe("");
-			expect(Object.keys(head.sections ?? {})).toEqual(["preamble", "tools", "rules", "docs", "cwd"]);
+			expect(Object.keys(head.sections ?? {})).toEqual(["preamble", "tools", "rules", "docs", "model", "cwd"]);
 			expect(head.toolsAdded?.map((tool) => tool.name)).toEqual(["read", "bash", "edit", "write"]);
 			expect(getSystemMessageText(head)).toBe(harness.session.systemPrompt);
+		} finally {
+			harness.cleanup();
+		}
+	});
+
+	test("names the request's model and patches only that section after a model switch", async () => {
+		const harness = await createHarness({
+			models: [
+				{ id: "faux-1", name: "One" },
+				{ id: "faux-2", name: "Two" },
+			],
+		});
+		try {
+			const requests: TranscriptContext[] = [];
+			harness.setResponses(
+				["first", "second"].map((text) => (providerContext: TranscriptContext) => {
+					requests.push(providerContext);
+					return fauxAssistantMessage(text);
+				}),
+			);
+			const { provider } = harness.getModel("faux-1")!;
+			await harness.session.prompt("one");
+			const head = requests[0]?.messages[0];
+			if (head?.role !== "system") throw new Error("expected system message");
+			expect(head.sections?.model).toBe(
+				`<model>\nYou are powered by the model One (id: faux-1, provider: ${provider}).\n</model>`,
+			);
+
+			await harness.session.setModel(harness.getModel("faux-2")!);
+			expect(harness.session.systemPrompt).toContain("You are powered by the model Two (id: faux-2");
+			await harness.session.prompt("two");
+			const update = requests[1]?.messages.filter((message) => message.role === "system").at(-1);
+			expect(update?.sections).toEqual({
+				model: `<model>\nYou are powered by the model Two (id: faux-2, provider: ${provider}).\n</model>`,
+			});
+			expect(getCurrentSystemPrompt(harness.session.messages)).toBe(harness.session.systemPrompt);
+		} finally {
+			harness.cleanup();
+		}
+	});
+
+	test("before_agent_start sees the model of the request after a model switch", async () => {
+		const seen: { prompt: string; options: string | undefined; ctx: string }[] = [];
+		const extension: ExtensionFactory = (pi) => {
+			pi.on("before_agent_start", (event, ctx) => {
+				seen.push({
+					prompt: event.systemPrompt,
+					options: event.systemPromptOptions.model?.id,
+					ctx: ctx.getSystemPrompt(),
+				});
+				// Extensions that extend the prompt send the text they were given.
+				return { systemPrompt: `${event.systemPrompt}\nextended` };
+			});
+		};
+		const harness = await createHarness({
+			models: [
+				{ id: "faux-1", name: "One" },
+				{ id: "faux-2", name: "Two" },
+			],
+			extensionFactories: [extension],
+		});
+		try {
+			const requests: TranscriptContext[] = [];
+			harness.setResponses([
+				(providerContext: TranscriptContext) => {
+					requests.push(providerContext);
+					return fauxAssistantMessage("ok");
+				},
+			]);
+			await harness.session.setModel(harness.getModel("faux-2")!);
+			await harness.session.prompt("which model?");
+			const named = "You are powered by the model Two (id: faux-2";
+			expect(seen[0]?.prompt).toContain(named);
+			expect(seen[0]?.options).toBe("faux-2");
+			expect(seen[0]?.ctx).toContain(named);
+			const head = requests[0]?.messages[0];
+			if (head?.role !== "system") throw new Error("expected system message");
+			expect(head.content).toContain(named);
+			expect(head.content).not.toContain("model One");
 		} finally {
 			harness.cleanup();
 		}
@@ -70,6 +149,65 @@ describe("system prompt updates", () => {
 		}
 	});
 
+	// #12547: a tool that registers late (after an await in session_start, or an MCP server) was appended to the active
+	// order on resume or reload. The prompt's <tools> section then changed order, a new system message was recorded and
+	// the next request missed the prompt cache.
+	test("keeps the transcript's tool order when a tool registers late on resume", async () => {
+		const tool = (name: string) => ({
+			name,
+			label: name,
+			description: `${name} description`,
+			promptSnippet: `${name} prompt snippet`,
+			parameters: Type.Object({}),
+			execute: async () => ({ content: [{ type: "text" as const, text: name }], details: {} }),
+		});
+		const first = await createHarness({
+			extensionFactories: [
+				(pi) => {
+					pi.registerTool(tool("late_tool"));
+					pi.registerTool(tool("early_tool"));
+				},
+			],
+			initialActiveToolNames: ["late_tool", "early_tool"],
+		});
+		try {
+			first.setResponses([fauxAssistantMessage("first")]);
+			await first.session.prompt("one");
+			const declared = getCurrentSystemMessage(first.session.messages)?.toolsAdded?.map((value) => value.name);
+			expect(declared).toEqual(["late_tool", "early_tool"]);
+		} catch (error) {
+			first.cleanup();
+			throw error;
+		}
+
+		// The resumed session registers early_tool at load and late_tool later.
+		let late: Parameters<ExtensionFactory>[0] | undefined;
+		const second = await createHarness({
+			extensionFactories: [
+				(pi) => {
+					pi.registerTool(tool("early_tool"));
+					late = pi;
+				},
+			],
+			sessionManager: first.sessionManager,
+		});
+		try {
+			// As createAgentSession does on resume, the agent starts from the transcript.
+			second.session.agent.state.messages = [...first.session.messages];
+			late?.registerTool(tool("late_tool"));
+			expect(second.session.getActiveToolNames()).toEqual(["late_tool", "early_tool"]);
+			second.setResponses([fauxAssistantMessage("second")]);
+			await second.session.prompt("two");
+			// The second harness runs in another directory, so only its cwd section may change.
+			const updates = second.session.messages.filter((message) => message.role === "system").slice(1);
+			expect(updates.map((message) => Object.keys(message.sections ?? {}))).toEqual([["cwd"]]);
+			expect(updates.map((message) => [message.toolsAdded, message.toolsRemoved])).toEqual([[undefined, undefined]]);
+		} finally {
+			second.cleanup();
+			first.cleanup();
+		}
+	});
+
 	test("opens a transcript without a system message and declares the prompt on the first request", async () => {
 		const tempDir = mkdtempSync(join(tmpdir(), "pi-system-prompt-migration-"));
 		try {
@@ -78,7 +216,7 @@ describe("system prompt updates", () => {
 			const created = await createAgentSession({
 				cwd: tempDir,
 				agentDir: join(tempDir, "agent"),
-				model: getModel("anthropic", "claude-sonnet-4-5")!,
+				model: getModel("anthropic", "claude-sonnet-4-6")!,
 				settingsManager: SettingsManager.inMemory(),
 				sessionManager,
 				noTools: "all",

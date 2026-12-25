@@ -474,7 +474,7 @@ Response:
 }
 ```
 
-If output was truncated, includes `fullOutputPath`:
+If output was truncated, includes `fullOutputPath`, or `fullOutputError` with the reason when the full output could not be saved (for example a full temp directory):
 ```json
 {
   "type": "response",
@@ -485,7 +485,7 @@ If output was truncated, includes `fullOutputPath`:
     "exitCode": 0,
     "cancelled": false,
     "truncated": true,
-    "fullOutputPath": "/tmp/pi-bash-abc123.log"
+    "fullOutputPath": "/tmp/pi-output-4242-5f0e2a6c9b1d4e3f8a7b6c5d4e3f2a1b-1234567-4026531836-k3J9x2/pi-bash-abc123.log"
   }
 }
 ```
@@ -746,7 +746,7 @@ Response:
 
 ### get_last_assistant_text
 
-Get the text content of the last assistant message.
+Get the text content of the last assistant message. Messages without text from an aborted or failed turn, or that only call tools, are skipped.
 
 ```json
 {"type": "get_last_assistant_text"}

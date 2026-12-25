@@ -189,6 +189,10 @@ function optionalSessionAffinityFormat(options?: Annotations<"openai" | "openai-
 	return opt(sessionAffinityFormat(options));
 }
 
+function optionalPromptCacheKeyMode(options?: Annotations<"auto" | "enabled" | "disabled">) {
+	return opt(union([stringLiteral("auto"), stringLiteral("enabled"), stringLiteral("disabled")], options));
+}
+
 const OpenAICompletionsCompatProperties = {
 	supportsStore: opt(
 		bool({
@@ -197,7 +201,7 @@ const OpenAICompletionsCompatProperties = {
 	),
 	supportsDeveloperRole: optionalCompatBoolean({
 		description:
-			"Whether the provider supports the developer role instead of system. Default: auto-detected from URL.",
+			"Whether to send system messages of reasoning models (the system prompt and mid-conversation system messages) with the developer role instead of system. Default: true only for api.openai.com.",
 	}),
 	supportsReasoningEffort: opt(
 		bool({
@@ -232,6 +236,18 @@ const OpenAICompletionsCompatProperties = {
 				"Whether a user message after tool results requires an assistant message in between. Default: auto-detected from URL.",
 		}),
 	),
+	requiresNonNullAssistantContent: opt(
+		bool({
+			description:
+				'Whether replayed assistant messages with no text (e.g. tool-call-only messages) must send "" instead of null content. Default: false.',
+		}),
+	),
+	requiresToolsWithToolHistory: opt(
+		bool({
+			description:
+				'Whether requests without tools must send "tools": [] when the conversation contains tool calls or tool results. Needed by some proxies in front of Anthropic, such as older LiteLLM versions. Default: false, the field is omitted.',
+		}),
+	),
 	requiresThinkingAsText: opt(
 		bool({
 			description:
@@ -250,6 +266,8 @@ const OpenAICompletionsCompatProperties = {
 				stringLiteral("openai"),
 				stringLiteral("openrouter"),
 				stringLiteral("deepseek"),
+				// Deprecated alias: keep existing models.json files valid now that Ant Ling uses the DeepSeek toggle.
+				stringLiteral("ant-ling"),
 				stringLiteral("together"),
 				stringLiteral("baseten"),
 				stringLiteral("zai"),
@@ -257,11 +275,10 @@ const OpenAICompletionsCompatProperties = {
 				stringLiteral("chat-template"),
 				stringLiteral("qwen-chat-template"),
 				stringLiteral("string-thinking"),
-				stringLiteral("ant-ling"),
 			],
 			{
 				description:
-					'Format for reasoning or thinking parameters. When omitted, Pi auto-detects the format from the provider URL. "openai" uses reasoning_effort, "openrouter" uses reasoning.effort, "deepseek" uses thinking.type plus reasoning_effort when supported, "together" uses reasoning.enabled plus reasoning_effort when supported, "baseten" uses configurable chat_template_args plus reasoning_effort when supported, "zai" uses thinking.type, "qwen" uses top-level enable_thinking, "qwen-chat-template" uses chat_template_kwargs.enable_thinking and preserve_thinking, "chat-template" uses configurable chat_template_kwargs, "string-thinking" uses top-level thinking, and "ant-ling" uses reasoning.effort only when the mapped effort is non-null.',
+					'Format for reasoning or thinking parameters. When omitted, Pi auto-detects the format from the provider URL. "openai" uses reasoning_effort, "openrouter" uses reasoning.effort, "deepseek" (deprecated alias: "ant-ling") uses thinking.type plus reasoning_effort when supported, "together" uses reasoning.enabled plus reasoning_effort when supported, "baseten" uses configurable chat_template_args plus reasoning_effort when supported, "zai" uses thinking.type, "qwen" uses top-level enable_thinking, "qwen-chat-template" uses chat_template_kwargs.enable_thinking and preserve_thinking, "chat-template" uses configurable chat_template_kwargs, and "string-thinking" uses top-level thinking.',
 			},
 		),
 	),
@@ -334,6 +351,10 @@ const OpenAICompletionsCompatProperties = {
 		description:
 			"Session-affinity header format. openai sends session_id, x-client-request-id, and x-session-affinity; openai-nosession sends x-client-request-id and x-session-affinity; openrouter sends x-session-id. Does not affect prompt_cache_key. Default: auto-detected.",
 	}),
+	promptCacheKeyMode: optionalPromptCacheKeyMode({
+		description:
+			"Controls the prompt_cache_key request field. auto sends it to api.openai.com, or with long cache retention when supportsLongCacheRetention is true; enabled sends it whenever caching is active, for compatible proxies; disabled never sends it. Default: auto.",
+	}),
 	supportsLongCacheRetention: optionalCompatBoolean({
 		description:
 			'Whether the provider supports long prompt cache retention (prompt_cache_retention: "24h" or Anthropic-style cache_control.ttl: "1h", depending on format). Default: auto-detected from provider and URL.',
@@ -342,6 +363,12 @@ const OpenAICompletionsCompatProperties = {
 		num({
 			description:
 				"vLLM scheduler priority sent as the top-level priority request field. Lower values are handled earlier and the server default is 0. Only meaningful with --scheduling-policy priority. Off by default and not set on the generated catalog.",
+		}),
+	),
+	billedCost: opt(
+		stringLiteral("new-api", {
+			description:
+				'Read the billed cost of each request from the gateway after the stream ends. "new-api" looks up the x-api-request-id response header in the new-api token log (/api/log/token) and converts its quota with quota_per_unit from /api/status. Keeps the catalog cost when the lookup fails. Off by default.',
 		}),
 	),
 };
@@ -364,7 +391,11 @@ const OpenAIResponsesCompatProperties = {
 	}),
 	sessionAffinityFormat: optionalSessionAffinityFormat({
 		description:
-			"Session-affinity header format. openai sends session_id and x-client-request-id; openai-nosession sends x-client-request-id; openrouter sends x-session-id. Does not affect prompt_cache_key. Default: auto-detected.",
+			"Session-affinity header format. openai sends session-id and x-client-request-id; openai-nosession sends x-client-request-id; openrouter sends x-session-id. Does not affect prompt_cache_key. Default: auto-detected.",
+	}),
+	promptCacheKeyMode: optionalPromptCacheKeyMode({
+		description:
+			"Controls the prompt_cache_key request field. auto and enabled send it whenever caching is active; disabled never sends it, for compatible proxies that reject it. Default: auto.",
 	}),
 	supportsLongCacheRetention: optionalCompatBoolean({
 		description:
@@ -401,7 +432,7 @@ const OpenAIResponsesCompatProperties = {
 	supportsMidConvoEffort: opt(
 		bool({
 			description:
-				"Whether thinking level changes are sent as configuration_update input items instead of changing reasoning.effort, so a change keeps the prompt cache. Only used by the openai-responses API, and ignored with Sign in with ChatGPT on the openai provider.",
+				"Whether thinking level changes are sent as configuration_update input items instead of changing reasoning.effort, so a change keeps the prompt cache. Used by the openai-responses and openai-codex-responses APIs, and ignored with Sign in with ChatGPT on the openai provider.",
 			default: false,
 		}),
 	),
@@ -492,6 +523,10 @@ const AnthropicMessagesCompatProperties = {
 			default: false,
 		}),
 	),
+	supportsMessageThreads: optionalCompatBoolean({
+		description:
+			"Whether the endpoint supports Anthropic message threads, which let a request with a session id send only the new messages and continue from the previous reply. Default: true for a baseUrl on api.anthropic.com, false otherwise. Set true for gateways that forward the thread request field.",
+	}),
 	allowedFallbackModels: opt(
 		arr(AnthropicAllowedFallbackModelSchema, {
 			maxItems: 3,
@@ -511,6 +546,11 @@ const BedrockCompatProperties = {
 		description: "Whether the model supports Bedrock strict tool schemas.",
 		default: false,
 	}),
+	supportsReasoningReplay: optionalCompatBoolean({
+		description:
+			"Whether the model accepts reasoning blocks from earlier assistant messages. When false, earlier reasoning is not sent back. The generated catalog disables this for Kimi K3 models, which fail on Converse when it is sent.",
+		default: true,
+	}),
 };
 
 export const BedrockCompatSchema = openObject(BedrockCompatProperties, {
@@ -524,6 +564,10 @@ const MistralConversationsCompatProperties = {
 			"Whether the exact model accepts system messages after the conversation has started. When false, later system messages are folded into the leading system message.",
 		default: false,
 	}),
+	supportsStrictMode: optionalCompatBoolean({
+		description: "Whether the model supports strict (schema-constrained) function tools.",
+		default: false,
+	}),
 };
 
 export const MistralConversationsCompatSchema = openObject(MistralConversationsCompatProperties, {
@@ -531,11 +575,33 @@ export const MistralConversationsCompatSchema = openObject(MistralConversationsC
 	additionalProperties: true,
 });
 
+const GoogleCompatProperties = {
+	supportsStrictMode: optionalCompatBoolean({
+		description:
+			"Whether the model enforces strict tools through Gemini's VALIDATED function-calling mode. The built-in catalog sets it for Gemini 3 and later. When omitted: true for model IDs containing gemini-3 or a later version, such as gemini-3-pro or vendor-gemini-4-argon, false otherwise. Set true for Gemini 3+ models served under IDs without the version, such as gemini-helium.",
+	}),
+	thinkingConfig: opt(
+		union([stringLiteral("level"), stringLiteral("budget")], {
+			description:
+				'How the model takes its thinking setting. "level" sends thinkingConfig.thinkingLevel (Gemini 3 and later, Gemma 4), "budget" sends thinkingConfig.thinkingBudget in tokens (Gemini 2.5). The built-in catalog sets it. When omitted: "level" for model IDs of Gemini 3 Pro or Flash, Gemini 4 or later, gemini-flash-latest, gemini-flash-lite-latest and Gemma 4, "budget" otherwise. Set "level" for Gemini 3+ models served under IDs without the version, such as gemini-helium.',
+		}),
+	),
+	requiresToolCallId: optionalCompatBoolean({
+		description:
+			"Whether function calls and responses must carry the tool call ID. The built-in catalog sets it for Gemini 3 and later. When omitted: true for model IDs containing gemini-3 or a later version and for claude-* and gpt-oss-* models, false otherwise. Set true for Gemini 3+ models served under IDs without the version, such as gemini-helium.",
+	}),
+};
+
+export const GoogleCompatSchema = openObject(GoogleCompatProperties, {
+	description: "Compatibility settings for the Google Generative AI and Vertex APIs.",
+	additionalProperties: true,
+});
+
 const SystemOneCompatProperties = {
 	imageInput: opt(
 		union([stringLiteral("assets"), stringLiteral("images"), stringLiteral("state-image-urls")], {
 			description:
-				'How the service takes classifier images. "assets" sends TypeSafe\'s assets map (PNG and JPEG) and references the images from the state, as TypeSafe and Jev on Workers AI expect. "images" sends Clef\'s images list of data URLs (PNG, JPEG, and WebP, at most four), as Clef on Workers AI expects. "state-image-urls" places image_url parts before the state, as OpenRouter expects; OpenRouter drops assets without an error. Auto-detected from the provider, baseUrl, and model ID. Classifier models read it from the provider-level compat; models and modelOverrides entries apply to chat models only.',
+				'How the service takes classifier images. "assets" sends TypeSafe\'s assets map (PNG and JPEG) and references the images from the state, as TypeSafe and Jev on Workers AI expect. "images" sends Clef\'s images list of data URLs (PNG, JPEG, and WebP; the model\'s inputLimits.images.maxPerRequest caps the count), as Clef on Workers AI expects. "state-image-urls" places image_url parts before the state, as OpenRouter expects; OpenRouter drops assets without an error. Auto-detected from the provider, baseUrl, and model ID. Classifier models read it from the provider-level compat, their models entry, and their classifierModelOverrides entry.',
 		}),
 	),
 	sendImageOptInHeader: optionalCompatBoolean({
@@ -561,9 +627,13 @@ const ProviderCompatPropertyOverrides = {
 	sessionAffinityFormat: optionalSessionAffinityFormat({
 		description: "Session-affinity header format. Defaults are API-specific or auto-detected.",
 	}),
+	promptCacheKeyMode: optionalPromptCacheKeyMode({
+		description:
+			"Controls the prompt_cache_key request field for openai-completions and openai-responses: auto keeps each API's default, enabled sends it whenever caching is active, disabled never sends it. Default: auto.",
+	}),
 	supportsMidConvoEffort: optionalCompatBoolean({
 		description:
-			"Whether thinking level changes are sent inside the conversation instead of changing the request's effort, so a change keeps the prompt cache. Used by the anthropic-messages and openai-responses APIs.",
+			"Whether thinking level changes are sent inside the conversation instead of changing the request's effort, so a change keeps the prompt cache. Used by the anthropic-messages, openai-responses, and openai-codex-responses APIs.",
 		default: false,
 	}),
 	supportsLongCacheRetention: optionalCompatBoolean({
@@ -637,6 +707,8 @@ export const CompatSchemasByApi = {
 	"anthropic-messages": AnthropicMessagesCompatSchema,
 	"bedrock-converse-stream": BedrockCompatSchema,
 	"mistral-conversations": MistralConversationsCompatSchema,
+	"google-generative-ai": GoogleCompatSchema,
+	"google-vertex": GoogleCompatSchema,
 	"typesafe-system-one": SystemOneCompatSchema,
 	"cloudflare-workers-ai-system-one": SystemOneCompatSchema,
 } as const;
@@ -648,6 +720,7 @@ const ProviderCompatProperties = mergeCompatProperties(
 		AnthropicMessagesCompatProperties,
 		BedrockCompatProperties,
 		MistralConversationsCompatProperties,
+		GoogleCompatProperties,
 		SystemOneCompatProperties,
 	],
 	ProviderCompatPropertyOverrides,
@@ -681,5 +754,7 @@ export interface AnthropicMessagesCompat extends Static<typeof AnthropicMessages
 export interface BedrockCompat extends Static<typeof BedrockCompatSchema> {}
 /** Compatibility settings for the Mistral chat API. */
 export interface MistralConversationsCompat extends Static<typeof MistralConversationsCompatSchema> {}
+/** Compatibility settings for the Google Generative AI and Vertex APIs. */
+export interface GoogleCompat extends Static<typeof GoogleCompatSchema> {}
 /** Compatibility settings for System One classifier APIs. */
 export interface SystemOneCompat extends Static<typeof SystemOneCompatSchema> {}

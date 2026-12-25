@@ -248,7 +248,7 @@ All components implement:
 
 ```typescript
 interface Component {
-  render(width: number): string[];
+  render(width: number): readonly string[];
   handleInput?(data: string): void;
   handleMouse?(event: TuiMouseEvent): TuiMouseEventResult | undefined;
   capturesViewportInput?: boolean;
@@ -258,7 +258,7 @@ interface Component {
 
 | Method | Description |
 |--------|-------------|
-| `render(width)` | Returns an array of strings, one per line. Each line **must not exceed `width`** or the TUI will error. Use `truncateToWidth()` or manual wrapping to ensure this. |
+| `render(width)` | Returns an array of strings, one per line. Each line **must not exceed `width`** or the TUI will error. Use `truncateToWidth()` or manual wrapping to ensure this. The result is read-only: components, including `Container`, `Box`, `Text`, and `Markdown`, return the same cached array while nothing changed. Copy it before modifying it, for example `[...super.render(width)]`. |
 | `handleInput?(data)` | Called when the component has focus and receives keyboard input. The `data` string contains raw terminal input (may include ANSI escape sequences). |
 | `handleMouse?(event)` | Called by `TuiAltScreen` for normalized pointer input targeted at the component. |
 | `capturesViewportInput?` | If true while the component has focus, `TuiAltScreen` passes its viewport scrolling and prompt-jump keys (`tui.altScreen.*` except search) to it instead of scrolling the viewport, as it does for a focused overlay. Set by `SelectList`, `SettingsList`, and `Editor` while autocomplete is open, so PageUp/PageDown move the selection. Only the focused component is checked: a wrapper that forwards input to a list must expose the list's value itself. Use `getSelectPageIndex(keybindings, data, selectedIndex, itemCount, pageSize)` to compute the new selection. |
@@ -386,6 +386,8 @@ const box = new Box(
 box.addChild(new Text("Content"));
 box.setBgFn((text) => chalk.bgBlue(text));  // Change background dynamically
 ```
+
+The box keeps its painted lines until its children, width, padding or background function change. A background function whose output changes on its own (for example one that reads the current theme) is not called again until `setBgFn()` or `invalidate()`.
 
 ### Text
 
@@ -714,7 +716,7 @@ editor.setAutocompleteProvider(provider);
 - Type `/` to see slash commands
 - Press `Tab` for file path completion
 - Works with `~/`, `./`, `../`, and `@` prefix
-- Filters to attachable files for `@` prefix
+- `@` starts a fuzzy file search (needs `fd`). Its items set `trigger: "@"`: `Editor` inserts the plain path without the `@`, and after a directory keeps searching inside it while the cursor stays in that path
 
 ## Key Detection
 
@@ -915,6 +917,12 @@ class CachedComponent implements Component {
   }
 }
 ```
+
+#### Render ownership
+
+Change-reporting components notify the parents that rendered them, so an unchanged subtree can reuse its cached lines. These subscriptions hold parents through weak references. A cached child can therefore be shared or mounted in a new parent without keeping discarded parents and their rendered output alive.
+
+The component tree or application must retain parents that are still in use. Explicit removal alone cannot manage subscription lifetime: a parent may be discarded without clearing its children. Dead subscriptions are pruned during registration, notification, and removal; no teardown call is required for collection.
 
 ## Example
 

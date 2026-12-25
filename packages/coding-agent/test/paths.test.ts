@@ -6,12 +6,15 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
 	canonicalizePath,
 	getCwdRelativePath,
+	getFileRevision,
+	getFileRevisionThisTurn,
 	getPathComparisonKey,
 	isLocalPath,
 	isPathWithin,
 	normalizePath,
 	normalizeWindowsShellPath,
 	pathsEqual,
+	resolveLinkUrl,
 	resolvePath,
 	shortenHomePath,
 } from "../src/utils/paths.ts";
@@ -242,5 +245,68 @@ describe("isLocalPath", () => {
 
 	it("returns false for https: protocol", () => {
 		expect(isLocalPath("https://example.com")).toBe(false);
+	});
+});
+
+describe("resolveLinkUrl", () => {
+	it("keeps URLs a terminal can open", () => {
+		expect(resolveLinkUrl("https://pi.dev/", "/repo")).toBe("https://pi.dev/");
+		expect(resolveLinkUrl("mailto:a@b.c", "/repo")).toBe("mailto:a@b.c");
+	});
+
+	it("resolves existing file paths against cwd and drops line suffixes", () => {
+		const dir = createTempDir();
+		const file = join(dir, "notes.md");
+		writeFileSync(file, "");
+		const url = pathToFileURL(file).href;
+		expect(resolveLinkUrl("notes.md", dir)).toBe(url);
+		expect(resolveLinkUrl("notes.md:12", dir)).toBe(url);
+		expect(resolveLinkUrl("notes.md#L3-L5", dir)).toBe(url);
+		expect(resolveLinkUrl(file, "/elsewhere")).toBe(url);
+	});
+
+	it("returns undefined for links that point nowhere", () => {
+		const dir = createTempDir();
+		expect(resolveLinkUrl("missing.md", dir)).toBeUndefined();
+		expect(resolveLinkUrl("\u2026", dir)).toBeUndefined();
+		expect(resolveLinkUrl("#section", dir)).toBeUndefined();
+		expect(resolveLinkUrl("vscode://file/x", dir)).toBeUndefined();
+	});
+});
+
+describe("getFileRevisionThisTurn", () => {
+	it("looks a file up once in a turn, and again in the next", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-revision-"));
+		try {
+			const file = join(dir, "auth.json");
+			writeFileSync(file, "{}");
+			const first = getFileRevisionThisTurn(file);
+			expect(first).toBe(getFileRevision(file));
+			writeFileSync(file, '{"changed": true}');
+			// The same turn: what was looked up.
+			expect(getFileRevisionThisTurn(file)).toBe(first);
+			await Promise.resolve();
+			// The next: the file as it is.
+			const next = getFileRevisionThisTurn(file);
+			expect(next).not.toBe(first);
+			expect(next).toBe(getFileRevision(file));
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("follows a revision read again with getFileRevision() in the same turn", () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-revision-"));
+		try {
+			const file = join(dir, "models-store.json");
+			writeFileSync(file, "{}");
+			const first = getFileRevisionThisTurn(file);
+			writeFileSync(file, '{"changed": true}');
+			const fresh = getFileRevision(file);
+			expect(fresh).not.toBe(first);
+			expect(getFileRevisionThisTurn(file)).toBe(fresh);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
 	});
 });

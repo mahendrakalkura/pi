@@ -18,6 +18,8 @@ export const MODEL_THINKING_LEVELS = ["off", ...THINKING_LEVELS] as const;
 export const MODEL_INPUT_MODALITIES = ["text", "image"] as const;
 export const CACHE_RETENTIONS = ["none", "short", "long"] as const;
 export const MODEL_PROMPT_CACHE_RETENTIONS = ["short", "long"] as const;
+/** Weekday names of a cost schedule window, in `Date.getDay()` order. */
+export const MODEL_COST_WEEKDAYS = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"] as const;
 
 export const ThinkingLevelSchema = oneOf(THINKING_LEVELS);
 export const ModelThinkingLevelSchema = oneOf(MODEL_THINKING_LEVELS);
@@ -37,7 +39,7 @@ export const ThinkingLevelMapSchema = object(
 	},
 	{
 		description:
-			"Provider value sent for each thinking level. null marks a level unsupported. Levels the model does not map use the provider's default value through high; xhigh and max are unsupported.",
+			"Provider value sent for each thinking level. A string is sent to the provider; null hides the level. Levels left out use the provider's default value for off through high; xhigh and max are opt-in and only offered when mapped to a string.",
 	},
 );
 
@@ -64,11 +66,59 @@ export const ModelCostTierSchema = object({
 	}),
 	...ModelCostRatesProperties,
 });
+export const ModelCostWindowsSchema = object(
+	{
+		timeZone: str({ description: "IANA time zone the days and hours are read in, such as UTC or Asia/Shanghai." }),
+		days: arr(oneOf(MODEL_COST_WEEKDAYS), { description: "Weekdays the hours apply on." }),
+		hours: arr(
+			object({
+				start: int({ minimum: 0, maximum: 23, description: "First hour, inclusive." }),
+				end: int({ minimum: 1, maximum: 24, description: "Hour the window closes, exclusive." }),
+			}),
+			{ description: "Hour ranges on each listed day, such as { start: 9, end: 12 } for 09:00 to 11:59." },
+		),
+		excludeDates: opt(
+			arr(str({ format: "date" }), {
+				description:
+					"Dates, as YYYY-MM-DD in the time zone, on which the hours do not apply, such as public holidays.",
+			}),
+		),
+	},
+	{ description: "Weekly windows, such as peak hours, read in a named time zone." },
+);
+export const ModelCostScheduleEntrySchema = object({
+	...ModelCostRatesProperties,
+	from: opt(
+		str({
+			format: "date-time",
+			description: "Requests started at or after this RFC 3339 date-time with offset use these rates.",
+		}),
+	),
+	until: opt(
+		str({
+			format: "date-time",
+			description: "Requests started before this RFC 3339 date-time with offset use these rates.",
+		}),
+	),
+	windows: opt(ModelCostWindowsSchema),
+});
 export const ModelCostSchema = object({
 	...ModelCostRatesProperties,
+	imageOutput: opt(
+		num({
+			description:
+				"Image output cost in USD per million tokens, for models that generate images. Image output tokens use this rate and the rest of output (text and reasoning) uses `output`. Unset means image tokens cost `output`.",
+		}),
+	),
 	tiers: opt(
 		arr(ModelCostTierSchema, {
 			description: "Request-wide pricing tiers. The highest matching input threshold applies to the full request.",
+		}),
+	),
+	schedule: opt(
+		arr(ModelCostScheduleEntrySchema, {
+			description:
+				"Time-based rates. The first entry whose from, until, and windows all hold at the request start replaces the base rates for that request. A matching tier still takes precedence.",
 		}),
 	),
 });
@@ -109,6 +159,8 @@ export type CacheRetention = Static<typeof CacheRetentionSchema>;
 export type ModelPromptCache = Static<typeof ModelPromptCacheSchema>;
 export type ModelCostRates = Static<typeof ModelCostRatesSchema>;
 export type ModelCostTier = Static<typeof ModelCostTierSchema>;
+export type ModelCostWindows = Static<typeof ModelCostWindowsSchema>;
+export type ModelCostScheduleEntry = Static<typeof ModelCostScheduleEntrySchema>;
 export type ModelCost = Static<typeof ModelCostSchema>;
 export type ModelImageResizeOptions = Static<typeof ModelImageResizeOptionsSchema>;
 export type ModelImageInputLimits = Static<typeof ModelImageInputLimitsSchema>;

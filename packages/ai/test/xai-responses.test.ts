@@ -9,7 +9,7 @@ import type { Context, Model } from "../src/types.ts";
 import { formatUserAgent } from "../src/utils/identity.ts";
 import { normalizeContext } from "../src/utils/transcript.ts";
 
-const PI_USER_AGENT = formatUserAgent();
+const PI_USER_AGENT = formatUserAgent({ client: "" });
 
 type CapturedRequest = {
 	url: string;
@@ -113,15 +113,8 @@ describe("xAI Responses provider", () => {
 		vi.restoreAllMocks();
 	});
 
-	it("excludes retired and redundant models from the built-in catalog", () => {
-		for (const modelId of [
-			"grok-3",
-			"grok-3-fast",
-			"grok-4.20-0309-non-reasoning",
-			"grok-4.20-0309-reasoning",
-			"grok-build-0.1",
-			"grok-code-fast-1",
-		]) {
+	it("excludes redundant models from the built-in catalog", () => {
+		for (const modelId of ["grok-4.20-0309-non-reasoning", "grok-4.20-0309-reasoning"]) {
 			expect(Object.keys(XAI_MODELS)).not.toContain(modelId);
 		}
 	});
@@ -179,7 +172,8 @@ describe("xAI Responses provider", () => {
 		expect(captured.url).toBe("https://api.x.ai/v1/responses");
 		expect(captured.headers.get("authorization")).toBe("Bearer xai-test-token");
 		expect(captured.headers.get("user-agent")).toBe(PI_USER_AGENT);
-		expect(captured.headers.get("session_id")).toBe("pi-session-123");
+		expect(captured.headers.get("session-id")).toBe("pi-session-123");
+		expect(captured.headers.get("session_id")).toBeNull();
 		expect(captured.body).toMatchObject({
 			model: "grok-4.5",
 			store: false,

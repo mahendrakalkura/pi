@@ -65,6 +65,16 @@ export const THEME_TOKENS = defineThemeTokens({
 	toolTitle: { slot: "foreground", description: "Tool execution box title color" },
 	toolOutput: { slot: "foreground", description: "Tool execution box output text color" },
 	mdHeading: { slot: "foreground", description: "Markdown heading text" },
+	mdBold: {
+		slot: "foreground",
+		description: "Markdown bold text (falls back to text when omitted)",
+		fallback: "text",
+	},
+	mdItalic: {
+		slot: "foreground",
+		description: "Markdown italic text (falls back to text when omitted)",
+		fallback: "text",
+	},
 	mdLink: { slot: "foreground", description: "Markdown link text" },
 	mdLinkUrl: { slot: "foreground", description: "Markdown link URL" },
 	mdCode: { slot: "foreground", description: "Markdown inline code" },

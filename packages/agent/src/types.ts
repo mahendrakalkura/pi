@@ -339,6 +339,13 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	 * The hook receives the agent abort signal and is responsible for honoring it.
 	 */
 	afterToolCall?: (context: AfterToolCallContext, signal?: AbortSignal) => Promise<AfterToolCallResult | undefined>;
+
+	/**
+	 * The error text of a call naming a tool that is not in `context.tools` (`runToolCall()`: its `tools`); unset or
+	 * undefined: `Tool <name> not found`. Lets the app say where such a tool is, as for a tool only other tools may call.
+	 * The hooks do not run for the call.
+	 */
+	missingToolError?: (toolCall: AgentToolCall) => string | undefined;
 }
 
 /**
@@ -502,7 +509,8 @@ export interface AgentTool<TParameters extends object = object, TDetails = any> 
 	replay?: "never" | "safe";
 	/**
 	 * Per-tool execution mode override.
-	 * - "sequential": this tool must execute one at a time with other tool calls.
+	 * - "sequential": this tool must execute alone. Calls before it finish first, and calls after it start once it
+	 *   has finished. Consecutive other calls between such calls still run in parallel.
 	 * - "parallel": this tool can execute concurrently with other tool calls.
 	 *
 	 * If omitted, the default execution mode applies.

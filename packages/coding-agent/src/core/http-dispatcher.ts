@@ -1,5 +1,8 @@
 import { EventEmitter } from "node:events";
-import * as undici from "undici";
+import { createRequire } from "node:module";
+import { RUNTIME_FETCH_WRAPPER } from "@earendil-works/pi-ai/utils/request-body";
+import type * as Undici from "undici";
+import { isBundledNode, isBunRuntime } from "../config.ts";
 
 export const DEFAULT_HTTP_IDLE_TIMEOUT_MS = 300_000;
 // Node's 250ms default can terminate valid connection attempts on high-latency routes.
@@ -14,7 +17,22 @@ export const HTTP_IDLE_TIMEOUT_CHOICES = [
 ] as const;
 
 const originalGlobalFetch = globalThis.fetch;
+let undiciModule: typeof Undici | undefined;
+
+/**
+ * Undici, loaded on first use: Bun never needs it (see configureHttpDispatcher), and loading it there costs startup
+ * time and memory. esbuild bundles the literal require() into the Node bundle; elsewhere it resolves from node_modules.
+ */
+function undici(): typeof Undici {
+	undiciModule ??= (isBundledNode ? require("undici") : createRequire(import.meta.url)("undici")) as typeof Undici;
+	return undiciModule;
+}
 let installedGlobalFetch: typeof globalThis.fetch | undefined;
+/**
+ * On Bun, the fetch for Pi's own provider requests. It is the global fetch, and it also sends a request again when a
+ * kept connection was closed under it (createBunResendingFetch). Undefined on Node, whose fetch does that itself.
+ */
+let providerFetch: typeof globalThis.fetch | undefined;
 
 export function parseHttpIdleTimeoutMs(value: unknown): number | undefined {
 	if (typeof value === "string") {
@@ -54,28 +72,215 @@ const ignoreUndiciDispatcherError = (_error: unknown): void => {};
 // Undici can emit an internal Client "error" while terminating a mid-stream
 // fetch body. The body stream still rejects through reader.read(); this listener
 // only prevents EventEmitter's unhandled "error" special case from crashing pi.
-function withUndiciErrorListener<T extends undici.Dispatcher>(dispatcher: T): T {
+function withUndiciErrorListener<T extends Undici.Dispatcher>(dispatcher: T): T {
 	if (dispatcher instanceof EventEmitter) {
 		EventEmitter.prototype.on.call(dispatcher, "error", ignoreUndiciDispatcherError);
 	}
 	return dispatcher;
 }
 
-function createUndiciClient(origin: string | URL, options: object): undici.Dispatcher {
-	return withUndiciErrorListener(new undici.Client(origin, options as undici.Client.Options));
+function createUndiciClient(origin: string | URL, options: object): Undici.Dispatcher {
+	return withUndiciErrorListener(new (undici().Client)(origin, options as Undici.Client.Options));
 }
 
-function createUndiciOriginDispatcher(origin: string | URL, options: object): undici.Dispatcher {
-	const dispatcherOptions = options as undici.Pool.Options;
+function createUndiciOriginDispatcher(origin: string | URL, options: object): Undici.Dispatcher {
+	const dispatcherOptions = options as Undici.Pool.Options;
 	if (dispatcherOptions.connections === 1) {
 		return createUndiciClient(origin, dispatcherOptions);
 	}
 	return withUndiciErrorListener(
-		new undici.Pool(origin, {
+		new (undici().Pool)(origin, {
 			...dispatcherOptions,
 			factory: createUndiciClient,
 		}),
 	);
+}
+
+/** Bun's fetch options: `timeout: false` turns off its own idle timer for the request. */
+interface BunRequestInit extends RequestInit {
+	timeout?: boolean;
+}
+
+// Statuses whose response cannot be constructed with a body.
+const NULL_BODY_STATUSES: ReadonlySet<number> = new Set([101, 103, 204, 205, 304]);
+
+function idleTimeoutError(timeoutMs: number): DOMException {
+	return new DOMException(`No data from the server for ${timeoutMs / 1000} s (HTTP idle timeout)`, "TimeoutError");
+}
+
+/**
+ * Body of `response` that fails with a TimeoutError, and aborts the request through `controller`, when a read waits
+ * longer than `timeoutMs` for the server. Time the consumer spends between reads does not count.
+ */
+function withBodyIdleTimeout(response: Response, controller: AbortController, timeoutMs: number): Response {
+	const reader = (response.body as ReadableStream<Uint8Array>).getReader();
+	let timedOut: DOMException | undefined;
+	const body = new ReadableStream<Uint8Array>({
+		async pull(streamController) {
+			const timer = setTimeout(() => {
+				timedOut = idleTimeoutError(timeoutMs);
+				controller.abort(timedOut);
+			}, timeoutMs);
+			let result: Awaited<ReturnType<typeof reader.read>>;
+			try {
+				result = await reader.read();
+			} catch (error) {
+				throw timedOut ?? error;
+			} finally {
+				clearTimeout(timer);
+			}
+			if (timedOut) throw timedOut;
+			if (result.done) streamController.close();
+			else streamController.enqueue(result.value);
+		},
+		cancel(reason) {
+			return reader.cancel(reason);
+		},
+	});
+	const wrapped = new Response(body, {
+		status: response.status,
+		statusText: response.statusText,
+		headers: response.headers,
+	});
+	Object.defineProperties(wrapped, {
+		url: { value: response.url },
+		redirected: { value: response.redirected },
+	});
+	return wrapped;
+}
+
+/** The longest delay setTimeout() holds (about 24.8 days); a longer one fires after 1 ms. */
+export const MAX_TIMER_MS = 2 ** 31 - 1;
+
+/**
+ * Bun's fetch with the HTTP idle timeout applied as undici's headersTimeout and bodyTimeout apply it on Node: no
+ * response headers within `timeoutMs`, or a body read that waits longer than `timeoutMs`, fails the request; 0 waits
+ * forever, and so does a timeout longer than a timer holds. Bun's own idle timer is turned off for the request: it does
+ * not read this setting (5 minutes, or BUN_CONFIG_HTTP_IDLE_TIMEOUT), so "disabled" or a longer timeout still failed
+ * after about 6 minutes (#206).
+ */
+export function createBunIdleTimeoutFetch(
+	bunFetch: typeof globalThis.fetch,
+	timeoutMs: number,
+): typeof globalThis.fetch {
+	const idleTimeoutFetch = async (
+		input: Parameters<typeof globalThis.fetch>[0],
+		init?: RequestInit,
+	): Promise<Response> => {
+		// A caller's own `timeout` option wins.
+		const bunInit: BunRequestInit = { timeout: false, ...init };
+		if (timeoutMs === 0 || timeoutMs > MAX_TIMER_MS) return bunFetch(input, bunInit);
+		const controller = new AbortController();
+		const callerSignal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
+		bunInit.signal = callerSignal ? AbortSignal.any([callerSignal, controller.signal]) : controller.signal;
+		const timer = setTimeout(() => controller.abort(idleTimeoutError(timeoutMs)), timeoutMs);
+		let response: Response;
+		try {
+			response = await bunFetch(input, bunInit);
+		} finally {
+			clearTimeout(timer);
+		}
+		if (!response.body || NULL_BODY_STATUSES.has(response.status)) return response;
+		return withBodyIdleTimeout(response, controller, timeoutMs);
+	};
+	// The request body reaches `bunFetch` unchanged, so pi-ai still sends it as the bytes it keeps between requests
+	// when `bunFetch` is the runtime's own.
+	Object.defineProperty(idleTimeoutFetch, RUNTIME_FETCH_WRAPPER, { value: bunFetch });
+	// Keep Bun's fetch.preconnect (see connection-warmer.ts).
+	const preconnect = (bunFetch as { preconnect?: unknown }).preconnect;
+	if (typeof preconnect === "function") Object.assign(idleTimeoutFetch, { preconnect: preconnect.bind(bunFetch) });
+	return idleTimeoutFetch as typeof globalThis.fetch;
+}
+
+/** The error codes of a connection the server closed (pi-ai's utils/retry.ts retries a request that failed so). */
+const CONNECTION_CLOSED_CODES: ReadonlySet<unknown> = new Set(["ECONNRESET", "EPIPE"]);
+
+/** `scheme://host:port` of a request: the connections Bun keeps for reuse are per origin. */
+function originOf(input: Parameters<typeof globalThis.fetch>[0]): string {
+	const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+	const pathStart = url.indexOf("/", url.indexOf("//") + 2);
+	return pathStart === -1 ? url : url.slice(0, pathStart);
+}
+
+/** Whether the request can be sent again as it is: its body is not a stream (a stream is read once). */
+function canResend(input: Parameters<typeof globalThis.fetch>[0], init: RequestInit | undefined): boolean {
+	if (input instanceof Request && input.body !== null) return false;
+	return !(init?.body instanceof ReadableStream);
+}
+
+/**
+ * Bun's fetch, sending a request once more when it failed only because the server closed a kept-alive connection as the
+ * request was sent on it.
+ *
+ * Problem: a server closes a connection it keeps alive when it has been idle for a while (or right after a response). A
+ * request sent on it just then fails with ECONNRESET (or EPIPE) before any answer; the server never read it. Node's fetch
+ * (undici) sends it again on a new connection; Bun's does not, so the request failed, and Pi's own retry (after 2 s, shown
+ * as an error) or the user had to send it again. Building requests faster made the race more likely.
+ *
+ * Solution: such a request is sent once more, at once, as browsers do: only when it failed with one of those codes before
+ * a response arrived (`fetch` gave no Response: a failure after the headers is never retried), when it may have gone out
+ * on a kept connection (the same origin answered an earlier request: a new connection that fails is not retried), when it
+ * was not aborted, and when its body can be sent again. Bun does not tell a request sent on a kept connection from one on a
+ * new connection, nor a failure before any byte of the answer from one in the middle of its status line; the origin rule
+ * stands for the first, and the second (a server that fails while it starts to answer) is retried by Pi's own retry too.
+ */
+export function createBunResendingFetch(bunFetch: typeof globalThis.fetch): typeof globalThis.fetch {
+	// Origins that answered a request: a later request to one may go out on a connection kept from it.
+	const answered = new Set<string>();
+	const resendingFetch = async (
+		input: Parameters<typeof globalThis.fetch>[0],
+		init?: RequestInit,
+	): Promise<Response> => {
+		const origin = originOf(input);
+		const mayReuse = answered.has(origin);
+		try {
+			const response = await bunFetch(input, init);
+			if (!mayReuse) answered.add(origin);
+			return response;
+		} catch (error) {
+			const code = typeof error === "object" && error !== null ? (error as { code?: unknown }).code : undefined;
+			const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
+			if (!mayReuse || !CONNECTION_CLOSED_CODES.has(code) || signal?.aborted || !canResend(input, init)) throw error;
+			return bunFetch(input, init);
+		}
+	};
+	// The request body reaches `bunFetch` unchanged (see createBunIdleTimeoutFetch).
+	Object.defineProperty(resendingFetch, RUNTIME_FETCH_WRAPPER, { value: bunFetch });
+	const preconnect = (bunFetch as { preconnect?: unknown }).preconnect;
+	if (typeof preconnect === "function") Object.assign(resendingFetch, { preconnect: preconnect.bind(bunFetch) });
+	return resendingFetch as typeof globalThis.fetch;
+}
+
+/**
+ * Bun's fetch does not use undici dispatchers (its "undici" module is a stand-in whose global dispatcher nothing
+ * reads), so the idle timeout is applied by wrapping the global fetch. Bun's own idle timer already is 5 minutes, the
+ * default, so with the default it is not wrapped for the timeout. Only Pi's own provider requests send a request again
+ * when a kept connection was closed under it (getProviderFetch()). The global fetch, which extensions use, does not,
+ * because a server can reset the connection after it processed a request, and an extension's POST would then take
+ * effect twice.
+ */
+function configureBunFetch(timeoutMs: number): void {
+	const current = globalThis.fetch;
+	if (current !== originalGlobalFetch && current !== installedGlobalFetch) {
+		// Provider requests use the fetch another module installed, as other requests do.
+		providerFetch = undefined;
+		return;
+	}
+	installedGlobalFetch =
+		timeoutMs === DEFAULT_HTTP_IDLE_TIMEOUT_MS
+			? originalGlobalFetch
+			: createBunIdleTimeoutFetch(originalGlobalFetch, timeoutMs);
+	globalThis.fetch = installedGlobalFetch;
+	providerFetch = createBunResendingFetch(installedGlobalFetch);
+}
+
+/**
+ * The fetch for Pi's own provider requests, which ModelRuntime passes as their `fetch` option. Undefined when they use
+ * the global fetch: on Node, and when an extension replaced the global fetch after Pi installed it, so that provider
+ * requests still go through the extension's fetch.
+ */
+export function getProviderFetch(): typeof globalThis.fetch | undefined {
+	return globalThis.fetch === installedGlobalFetch ? providerFetch : undefined;
 }
 
 export function configureHttpDispatcher(timeoutMs: number = DEFAULT_HTTP_IDLE_TIMEOUT_MS): void {
@@ -83,8 +288,12 @@ export function configureHttpDispatcher(timeoutMs: number = DEFAULT_HTTP_IDLE_TI
 	if (normalizedTimeoutMs === undefined) {
 		throw new Error(`Invalid HTTP idle timeout: ${String(timeoutMs)}`);
 	}
+	if (isBunRuntime) {
+		configureBunFetch(normalizedTimeoutMs);
+		return;
+	}
 	const dispatcher = withUndiciErrorListener(
-		new undici.EnvHttpProxyAgent({
+		new (undici().EnvHttpProxyAgent)({
 			allowH2: false,
 			// Keep HTTP origins on CONNECT tunnels as they were before Undici 8.7.
 			proxyTunnel: true,
@@ -97,7 +306,7 @@ export function configureHttpDispatcher(timeoutMs: number = DEFAULT_HTTP_IDLE_TI
 			factory: createUndiciOriginDispatcher,
 		}),
 	);
-	undici.setGlobalDispatcher(dispatcher);
+	undici().setGlobalDispatcher(dispatcher);
 	// Keep fetch and the dispatcher on the same undici implementation. Node 26.0's
 	// bundled fetch can otherwise consume compressed responses through npm undici's
 	// dispatcher without decompressing them, causing response.json() failures.
@@ -107,7 +316,7 @@ export function configureHttpDispatcher(timeoutMs: number = DEFAULT_HTTP_IDLE_TI
 			? globalThis.fetch === originalGlobalFetch
 			: globalThis.fetch === installedGlobalFetch;
 	if (shouldInstallGlobals) {
-		undici.install?.();
+		undici().install?.();
 		installedGlobalFetch = globalThis.fetch;
 	}
 }

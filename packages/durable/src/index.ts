@@ -1,4 +1,4 @@
-export type { NativeWatchCall, WatchCall, WatchEnd, WatchHandle } from "@earendil-works/chord";
+export type { NativeWatchCall, WatchCall, WatchEnd, WatchHandle } from "@earendil-works/chord/watch";
 export { defineDoc, defineDocFamily } from "./documents.ts";
 export {
 	AssistantEntry,
@@ -31,7 +31,7 @@ export {
 	CompactionTask,
 	type SummaryRequest,
 } from "./harness/compaction.ts";
-export { defineExtension, defineTool, hook, runEndTask, section, wrapSection, wrapTool } from "./harness/define.ts";
+export { defineExtension, defineTool, hook, hookTask, section, wrapSection, wrapTool } from "./harness/define.ts";
 export {
 	type GenerationCheckpoint,
 	type GenerationInput,
@@ -39,7 +39,7 @@ export {
 	GenerationTask,
 } from "./harness/generation.ts";
 export { DEFAULT_HARNESS_IDENTITY, Harness } from "./harness/harness.ts";
-export { InboxDoc, type InboxItem, type InboxState } from "./harness/inbox.ts";
+export { InboxDoc, type InboxItem, type InboxState, type WithdrawnInput } from "./harness/inbox.ts";
 export {
 	type CompactionFailure,
 	type CompactionStatus,
@@ -75,6 +75,7 @@ export {
 } from "./harness/transcript.ts";
 export type {
 	AfterFailedRun,
+	AfterToolsDecision,
 	Agent,
 	AgentChange,
 	AgentState,
@@ -87,6 +88,7 @@ export type {
 	ContextView,
 	Conversation,
 	ConversationAbortOptions,
+	ConversationAbortResult,
 	ConversationCreateOptions,
 	ConversationHandle,
 	ConversationInit,
@@ -103,9 +105,12 @@ export type {
 	HookRegistration,
 	HookResult,
 	HooksOf,
+	HookTask,
 	InputEntry,
 	InputSubmissionDraft,
 	ModelRef,
+	NestedCallOptions,
+	NestedToolCall,
 	NestedToolExecutionResult,
 	ProgressPolicy,
 	PromptInput,
@@ -114,7 +119,9 @@ export type {
 	Registry,
 	RegistryReader,
 	RegistrySnapshot,
-	RunEndTask,
+	RunCut,
+	RunEnd,
+	RunEndApi,
 	RunSummary,
 	Settings,
 	SettledSubmissionRecord,
@@ -129,14 +136,27 @@ export type {
 	ToolExecutionResult,
 	ToolHookCall,
 	ToolHooks,
+	ToolNamespace,
+	ToolOutcome,
+	ToolPark,
 	ToolRegistration,
 	UserInput,
 	Wake,
 	Wrap,
+	YieldDecision,
 } from "./harness/types.ts";
-export { UsageDoc, type UsageState } from "./harness/usage.ts";
+export { recordUsage, UsageDoc, type UsageState } from "./harness/usage.ts";
 export type { ConversationView, ConversationWindow } from "./harness/view.ts";
 export { createSession } from "./session/session.ts";
+export {
+	defineSignal,
+	type SignalDefinition,
+	type SignalKey,
+	type SignalResult,
+	type SignalState,
+	type SignalToken,
+	SubmissionSettled,
+} from "./signals.ts";
 export { MemoryStorage } from "./storage/memory.ts";
 export { defineTask } from "./tasks.ts";
 export type {
@@ -210,6 +230,7 @@ export type {
 	StoredDocument,
 	SubmissionCreate,
 	SubmissionId,
+	SubmissionNotify,
 	SubmissionQuery,
 	SubmissionRecord,
 	SubmissionSettlement,
@@ -230,5 +251,6 @@ export type {
 	Tx,
 	TypedEntry,
 	TypedEntryDraft,
+	WakeReason,
 } from "./types.ts";
 export { ROOT_CONVERSATION_ID } from "./types.ts";

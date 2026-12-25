@@ -549,6 +549,27 @@ describe("ModelRegistry", () => {
 			expect(compat?.supportsEagerToolInputStreaming).toBe(false);
 		});
 
+		test("custom models inherit and override prompt cache key mode independently of long retention", async () => {
+			const provider: ModelsJsonProvider = {
+				baseUrl: "https://proxy.example.com/v1",
+				api: "openai-completions",
+				compat: { promptCacheKeyMode: "enabled", supportsLongCacheRetention: false },
+				models: [{ id: "inherited" }, { id: "disabled", compat: { promptCacheKeyMode: "disabled" } }],
+			};
+			writeRawModelsJson({ demo: provider });
+
+			const registry = await createModelRegistry(authStorage, modelsJsonPath);
+			expect(registry.getError()).toBeUndefined();
+			expect(registry.find("demo", "inherited")?.compat).toMatchObject({
+				promptCacheKeyMode: "enabled",
+				supportsLongCacheRetention: false,
+			});
+			expect(registry.find("demo", "disabled")?.compat).toMatchObject({
+				promptCacheKeyMode: "disabled",
+				supportsLongCacheRetention: false,
+			});
+		});
+
 		test("compat schema accepts long cache retention flag", async () => {
 			writeRawModelsJson({
 				demo: {
@@ -922,6 +943,22 @@ describe("ModelRegistry", () => {
 			expect((opus?.compat as OpenAICompletionsCompat | undefined)?.supportsFinishReason).toBe(true);
 		});
 
+		test("built-in models inherit prompt cache key support unless overridden", async () => {
+			const provider: ModelsJsonProvider = {
+				baseUrl: "https://proxy.example.com/v1",
+				compat: { promptCacheKeyMode: "enabled" },
+				modelOverrides: {
+					"gpt-4o-mini": { compat: { promptCacheKeyMode: "disabled" } },
+				},
+			};
+			writeRawModelsJson({ openai: provider });
+
+			const registry = await createModelRegistry(authStorage, modelsJsonPath);
+			expect(registry.getError()).toBeUndefined();
+			expect(registry.find("openai", "gpt-4o")?.compat).toMatchObject({ promptCacheKeyMode: "enabled" });
+			expect(registry.find("openai", "gpt-4o-mini")?.compat).toMatchObject({ promptCacheKeyMode: "disabled" });
+		});
+
 		test("model override deep merges compat settings", async () => {
 			writeRawModelsJson({
 				openrouter: {
@@ -1021,7 +1058,7 @@ describe("ModelRegistry", () => {
 				openrouter: {
 					modelOverrides: {
 						"anthropic/claude-sonnet-4.5": {
-							cost: { input: 99 },
+							cost: { input: 99, imageOutput: 60 },
 						},
 					},
 				},
@@ -1033,8 +1070,83 @@ describe("ModelRegistry", () => {
 
 			// Input cost should be overridden
 			expect(sonnet?.cost.input).toBe(99);
+			expect(sonnet?.cost.imageOutput).toBe(60);
 			// Other cost fields should be preserved from built-in
 			expect(sonnet?.cost.output).toBeGreaterThan(0);
+		});
+
+		test("custom models and model overrides carry a cost schedule", async () => {
+			const schedule = [
+				{
+					windows: {
+						timeZone: "UTC",
+						days: ["mon", "fri"],
+						hours: [{ start: 1, end: 4 }],
+						excludeDates: ["2027-01-01"],
+					},
+					input: 0.3,
+					output: 1.2,
+					cacheRead: 0.006,
+					cacheWrite: 0,
+				},
+				{ until: "2027-01-01T00:00:00+08:00", input: 0.417, output: 1.2505, cacheRead: 0.021, cacheWrite: 0 },
+			];
+			const custom = providerConfig("https://custom.example.com/v1", [{ id: "flash" }], "openai-completions");
+			writeRawModelsJson({
+				custom: {
+					...custom,
+					compat: { billedCost: "new-api" },
+					models: custom.models!.map((model) => ({ ...model, cost: { ...model.cost, schedule } })),
+				},
+				openrouter: { modelOverrides: { "anthropic/claude-sonnet-4.5": { cost: { schedule } } } },
+			});
+
+			const registry = await createModelRegistry(authStorage, modelsJsonPath);
+			expect(registry.getError()).toBeUndefined();
+			const flash = getModelsForProvider(registry, "custom")[0] as Model<"openai-completions"> | undefined;
+			expect(flash?.cost.schedule).toEqual(schedule);
+			expect(flash?.compat?.billedCost).toBe("new-api");
+			const sonnet = getModelsForProvider(registry, "openrouter").find(
+				(m) => m.id === "anthropic/claude-sonnet-4.5",
+			);
+			expect(sonnet?.cost.schedule).toEqual(schedule);
+			expect(sonnet?.cost.output).toBeGreaterThan(0);
+		});
+
+		test("rejects a cost schedule with an unknown weekday, an undated cutoff, or a malformed excluded date", async () => {
+			const custom = providerConfig("https://custom.example.com/v1", [{ id: "flash" }], "openai-completions");
+			const rates = { input: 1, output: 1, cacheRead: 0, cacheWrite: 0 };
+			writeRawModelsJson({
+				custom: {
+					...custom,
+					models: custom.models!.map((model) => ({
+						...model,
+						cost: {
+							...model.cost,
+							schedule: [
+								{ windows: { timeZone: "UTC", days: ["monday"], hours: [{ start: 1, end: 4 }] }, ...rates },
+								{ until: "2026-12-31", ...rates },
+								{
+									windows: {
+										timeZone: "UTC",
+										days: ["mon"],
+										hours: [{ start: 1, end: 4 }],
+										excludeDates: ["2027/01/01"],
+									},
+									...rates,
+								},
+							],
+						},
+					})),
+				},
+			});
+
+			const registry = await createModelRegistry(authStorage, modelsJsonPath);
+			expect(registry.getError()).toContain(
+				"cost.schedule.0.windows.days.0: must be equal to one of the allowed values",
+			);
+			expect(registry.getError()).toContain('cost.schedule.1.until: must match format "date-time"');
+			expect(registry.getError()).toContain('cost.schedule.2.windows.excludeDates.0: must match format "date"');
 		});
 
 		test("model override can add headers at request time", async () => {

@@ -59,9 +59,9 @@ function createTreeUI() {
 		ui,
 		onEscape,
 		targetId,
-		async select() {
+		async select(entryId = targetId) {
 			expect(selector).toBeDefined();
-			await selector!.getTreeList().onSelect!(targetId);
+			await selector!.getTreeList().onSelect!(entryId);
 		},
 	};
 }
@@ -107,6 +107,15 @@ describe("InteractiveMode tree navigation availability", () => {
 		expect(ui.showError).not.toHaveBeenCalled();
 	});
 
+	it("re-renders the branch without refilling editor history", async () => {
+		const { ui, select } = createTreeUI();
+
+		await select();
+
+		expect(ui.session.navigateTree).toHaveBeenCalledOnce();
+		expect(ui.renderInitialMessages).toHaveBeenCalledWith({ populateHistory: false });
+	});
+
 	it("still aborts an active response before navigating", async () => {
 		const { ui, select } = createTreeUI();
 		ui.session.isStreaming = true;
@@ -139,6 +148,29 @@ describe("InteractiveMode tree navigation availability", () => {
 		expect(ui.showStatusIndicator).not.toHaveBeenCalled();
 		expect(ui.clearStatusIndicator).not.toHaveBeenCalled();
 		expect(ui.defaultEditor.onEscape).toBe(onEscape);
+		expect(ui.session.navigateTree).not.toHaveBeenCalled();
+	});
+
+	// Related to #12576: a user message at the leaf moves the leaf to its parent.
+	it("navigates when the selected leaf is a user message", async () => {
+		const { ui, select } = createTreeUI();
+		const leafId = ui.sessionManager.appendMessage(userMsg("retry me"));
+
+		await select(leafId);
+
+		expect(ui.showStatus).not.toHaveBeenCalledWith("Already at this point");
+		expect(ui.session.navigateTree).toHaveBeenCalledWith(leafId, {
+			summarize: false,
+			customInstructions: undefined,
+		});
+	});
+
+	it("keeps selecting an assistant message at the leaf a no-op", async () => {
+		const { ui, select } = createTreeUI();
+
+		await select(ui.sessionManager.getLeafId()!);
+
+		expect(ui.showStatus).toHaveBeenCalledWith("Already at this point");
 		expect(ui.session.navigateTree).not.toHaveBeenCalled();
 	});
 });

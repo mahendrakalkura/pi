@@ -1,4 +1,5 @@
-import type { Context, Draft } from "@earendil-works/chord";
+import type { Context } from "@earendil-works/chord/context";
+import type { Draft } from "@earendil-works/chord/delta";
 import type { AssistantMessage, Message, ModelThinkingLevel, SimpleStreamOptions } from "@earendil-works/pi-ai";
 import { calculateContextTokens, estimateMessageTokens } from "@earendil-works/pi-ai/utils/estimate";
 import { isRetryableAssistantError, retryDelayMs } from "@earendil-works/pi-ai/utils/retry";
@@ -32,6 +33,7 @@ import type {
 	CompactionPolicy,
 	CompactionReason,
 	CompactionResult,
+	CompactionSettings,
 	ContextView,
 	ConversationStreamOptions,
 	ModelRef,
@@ -47,7 +49,6 @@ export type SummaryRequest = {
 	model: ModelRef;
 	thinkingLevel: ModelThinkingLevel;
 	streamOptions: ConversationStreamOptions;
-	maxTokens: number;
 	/** Newest entry of the context the range was selected from. */
 	tail: EntryId;
 	/** First entry kept verbatim; the summary's `head`. */
@@ -124,7 +125,7 @@ export const CompactionTask = defineTask<CompactionInput, CompactionCheckpoint, 
 			const ref = agent.model;
 			const model = ref === undefined ? undefined : runtime.models.getModel(ref.provider, ref.modelId);
 			if (ref === undefined || model === undefined) return failNoModel(runtime, ref, context);
-			const policy = compactionPolicy(settings, ref);
+			const policy = compactionPolicy(settings, ref, agent.compaction);
 			const view = await runtime.context(conversationId, context);
 			const cut = selectCut(view, policy.keepRecentTokens);
 			if (cut === undefined) return complete(runtime, context);
@@ -137,21 +138,20 @@ export const CompactionTask = defineTask<CompactionInput, CompactionCheckpoint, 
 				firstKept,
 				...(instructions === undefined ? {} : { instructions }),
 			};
-			let decision: { readonly decline: true } | { readonly summary: string } | undefined;
+			let decision:
+				| { readonly kind: "decline" }
+				| { readonly kind: "summary"; readonly summary: string }
+				| undefined;
 			await runtime.hooks.each("beforeCompact", async (hook) => {
 				if (decision === undefined) decision = await hook(compaction, runtime, context);
 			});
-			if (decision !== undefined && "decline" in decision) return complete(runtime, context);
-			if (decision !== undefined) return place(runtime, firstKept, decision.summary, context);
+			if (decision?.kind === "decline") return complete(runtime, context);
+			if (decision?.kind === "summary") return place(runtime, firstKept, decision.summary, context);
 			const request: SummaryRequest = {
 				attempt: 1,
 				model: ref,
 				thinkingLevel: agent.thinkingLevel,
 				streamOptions: settings.stream,
-				maxTokens: Math.min(
-					Math.floor(0.8 * policy.reserveTokens),
-					model.maxTokens > 0 ? model.maxTokens : Number.POSITIVE_INFINITY,
-				),
 				tail: view.entries.reduce((tail, entry) => (entry.id > tail ? entry.id : tail), firstKept),
 				firstKept,
 			};
@@ -160,7 +160,7 @@ export const CompactionTask = defineTask<CompactionInput, CompactionCheckpoint, 
 		summarize: async (task, runtime, context) => {
 			if (cutOffTooOften(task, runtime)) return failCutOff(runtime, task, context);
 			const { phase: _, ...request } = task.state.checkpoint;
-			const { model: ref, thinkingLevel, streamOptions, maxTokens, tail, firstKept, attempt } = request;
+			const { model: ref, thinkingLevel, streamOptions, tail, firstKept, attempt } = request;
 			const model = runtime.models.getModel(ref.provider, ref.modelId);
 			if (model === undefined) return failNoModel(runtime, ref, context);
 			// The context at `tail` is immutable, so this is the range `select` chose.
@@ -176,10 +176,11 @@ export const CompactionTask = defineTask<CompactionInput, CompactionCheckpoint, 
 				},
 			];
 			const { deferred: _deferred, ...forwarded } = streamOptions;
+			// No maxTokens: the provider sizes the output from the model's limit and this request's context, as for a
+			// turn. A cap at a share of reserveTokens left too little room for thinking at high levels (#13546).
 			const options: SimpleStreamOptions = {
 				...forwarded,
 				cacheRetention: "none",
-				maxTokens,
 				signal: runtime.signal,
 				telemetry: context.telemetry,
 				sessionId: await ensureProviderSessionId(runtime, context),
@@ -195,7 +196,8 @@ export const CompactionTask = defineTask<CompactionInput, CompactionCheckpoint, 
 				isRetryableAssistantError(message) &&
 				policy.enabled &&
 				attempt <= policy.maxRetries;
-			const until = retry ? runtime.now() + retryDelayMs(policy, attempt) : 0;
+			const from = runtime.now();
+			const until = retry ? from + retryDelayMs(policy, attempt) : 0;
 			await runtime.commit(async (tx, current): Promise<Next> => {
 				await recordUsage(
 					tx,
@@ -208,7 +210,7 @@ export const CompactionTask = defineTask<CompactionInput, CompactionCheckpoint, 
 				if (summary !== undefined) return placeSummary(tx, runtime, current, live, firstKept, summary);
 				if (retry) {
 					const status = compactionStatus(live, runtime.taskId);
-					if (status !== undefined) status.retry = { at: until, error: message.errorMessage ?? "" };
+					if (status !== undefined) status.retry = { from, at: until, error: message.errorMessage ?? "" };
 					const checkpoint = { phase: "retry", ...request, until } as const;
 					return { status: "sleeping", checkpoint, until };
 				}
@@ -263,15 +265,32 @@ export async function createCompaction(
 	return taskId;
 }
 
-/** The compaction policy for `model`: its `modelOverrides` entry over the harness-wide policy, field by field. */
-export function compactionPolicy(settings: Settings, model: ModelRef): CompactionPolicy {
-	const { modelOverrides, ...policy } = settings.compaction;
-	const override = modelOverrides?.[`${model.provider}/${model.modelId}`];
+/**
+ * The compaction policy for `model` in a conversation, field by field: the conversation's `modelOverrides` entry, the
+ * harness's, the conversation's own fields, then the harness-wide policy. A model-specific value beats a general one,
+ * and the conversation beats the harness at the same level. The exception: the conversation's own `enabled: false` also
+ * beats the harness's model override, since turning compaction off for a conversation does not depend on the model.
+ */
+export function compactionPolicy(
+	settings: Settings,
+	model: ModelRef,
+	conversation: CompactionSettings | undefined,
+): CompactionPolicy {
+	const key = `${model.provider}/${model.modelId}`;
+	const { modelOverrides, ...harness } = settings.compaction;
+	const conversationModel = conversation?.modelOverrides?.[key];
+	const layers: readonly (Partial<CompactionPolicy> | undefined)[] = [
+		conversationModel,
+		modelOverrides?.[key],
+		conversation,
+	];
+	const field = <K extends keyof CompactionPolicy>(name: K): CompactionPolicy[K] =>
+		layers.find((layer) => layer?.[name] !== undefined)?.[name] ?? harness[name];
 	return {
-		enabled: override?.enabled ?? policy.enabled,
-		reserveTokens: override?.reserveTokens ?? policy.reserveTokens,
-		keepRecentTokens: override?.keepRecentTokens ?? policy.keepRecentTokens,
-		backgroundTokens: override?.backgroundTokens ?? policy.backgroundTokens,
+		enabled: conversationModel?.enabled ?? (conversation?.enabled === false ? false : field("enabled")),
+		reserveTokens: field("reserveTokens"),
+		keepRecentTokens: field("keepRecentTokens"),
+		backgroundTokens: field("backgroundTokens"),
 	};
 }
 

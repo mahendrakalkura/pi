@@ -12,6 +12,11 @@ export interface ModelsStoreEntry {
 	 * (quotes included) and echoed back as If-None-Match.
 	 */
 	etag?: string;
+	/**
+	 * Where the provider fetched the catalog from, for a provider whose source can change between runs (Radius: its
+	 * gateway's origin). Stored verbatim; the provider ignores a catalog of another source.
+	 */
+	source?: string;
 }
 
 export interface ModelsStoreOperationOptions {
@@ -20,6 +25,7 @@ export interface ModelsStoreOperationOptions {
 
 /** Persistent model catalogs keyed by provider ID. */
 export interface ModelsStore {
+	/** Returns an entry the caller owns and may modify: a copy, never the store's own object. */
 	read(providerId: string, options?: ModelsStoreOperationOptions): Promise<ModelsStoreEntry | undefined>;
 	write(providerId: string, entry: ModelsStoreEntry, options?: ModelsStoreOperationOptions): Promise<void>;
 	delete(providerId: string, options?: ModelsStoreOperationOptions): Promise<void>;

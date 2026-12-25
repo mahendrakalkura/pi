@@ -1,10 +1,8 @@
-import { realpathSync, statSync } from "node:fs";
+import { existsSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve as nodeResolvePath, posix, relative, sep, win32 } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { spawnProcessSync } from "./child-process.ts";
-
-const UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
 
 export interface PathInputOptions {
 	/** Trim leading/trailing whitespace before normalization. */
@@ -13,10 +11,6 @@ export interface PathInputOptions {
 	expandTilde?: boolean;
 	/** Home directory used for `~` expansion. Defaults to `os.homedir()`. */
 	homeDir?: string;
-	/** Strip a leading `@`, used for CLI @file paths. */
-	stripAtPrefix?: boolean;
-	/** Normalize unicode space variants to regular spaces. */
-	normalizeUnicodeSpaces?: boolean;
 }
 
 /**
@@ -78,12 +72,39 @@ export function shortenHomePath(path: string, homeDir: string = homedir()): stri
 }
 
 export function getFileRevision(path: string): string | undefined {
+	let revision: string | undefined;
 	try {
 		const stats = statSync(path, { bigint: true });
-		return `${stats.dev}:${stats.ino}:${stats.size}:${stats.mtimeNs}:${stats.ctimeNs}`;
+		revision = `${stats.dev}:${stats.ino}:${stats.size}:${stats.mtimeNs}:${stats.ctimeNs}`;
 	} catch {
-		return undefined;
+		revision = undefined;
 	}
+	if (revisionsThisTurn.has(path)) revisionsThisTurn.set(path, revision);
+	return revision;
+}
+
+// Revisions looked up in this turn of the event loop (until its microtasks run), by path.
+const revisionsThisTurn = new Map<string, string | undefined>();
+let revisionsThisTurnCleared = true;
+
+/**
+ * getFileRevision(), looked up once in a turn of the event loop. For "has the file changed since it was read?", which a
+ * burst of reads asks again and again: Pi asks it of auth.json for each provider's credentials when it refreshes its models,
+ * hundreds of times in one go. Whatever this process writes, it writes in a later turn (or reads the revision again with
+ * getFileRevision(), which this follows).
+ */
+export function getFileRevisionThisTurn(path: string): string | undefined {
+	if (revisionsThisTurn.has(path)) return revisionsThisTurn.get(path);
+	const revision = getFileRevision(path);
+	revisionsThisTurn.set(path, revision);
+	if (revisionsThisTurnCleared) {
+		revisionsThisTurnCleared = false;
+		queueMicrotask(() => {
+			revisionsThisTurn.clear();
+			revisionsThisTurnCleared = true;
+		});
+	}
+	return revision;
 }
 
 /**
@@ -119,12 +140,6 @@ export function normalizeWindowsShellPath(filePath: string): string {
 
 export function normalizePath(input: string, options: PathInputOptions = {}): string {
 	let normalized = options.trim ? input.trim() : input;
-	if (options.normalizeUnicodeSpaces) {
-		normalized = normalized.replace(UNICODE_SPACES, " ");
-	}
-	if (options.stripAtPrefix && normalized.startsWith("@")) {
-		normalized = normalized.slice(1);
-	}
 	if (process.platform === "win32") {
 		normalized = normalizeWindowsShellPath(normalized);
 	}
@@ -164,6 +179,16 @@ export function getCwdRelativePath(filePath: string, cwd: string): string | unde
 export function formatPathRelativeToCwdOrAbsolute(filePath: string, cwd: string): string {
 	const absolutePath = resolvePath(filePath, cwd);
 	return (getCwdRelativePath(absolutePath, cwd) ?? absolutePath).split(sep).join("/");
+}
+
+/** URL a terminal can open for a Markdown link href, resolving file paths against cwd; undefined when it points nowhere. */
+export function resolveLinkUrl(href: string, cwd: string): string | undefined {
+	if (/^(https?|mailto|file):/i.test(href)) return href;
+	// Agents link files with a line suffix (`a.ts:12`, `a.ts#L12`) that terminals cannot open.
+	const filePath = href.replace(/(:\d+(:\d+)?|#L\d+(-L?\d+)?)$/, "");
+	if (!filePath) return undefined;
+	const absolutePath = resolvePath(filePath, cwd);
+	return existsSync(absolutePath) ? pathToFileURL(absolutePath).href : undefined;
 }
 
 export function markPathIgnoredByCloudSync(path: string): void {

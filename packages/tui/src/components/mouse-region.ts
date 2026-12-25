@@ -1,6 +1,11 @@
 import {
 	type Component,
 	dispatchMouseEvent,
+	markReportsChanges,
+	renderChildFor,
+	reportRenderChange,
+	reportsChanges,
+	setSubtreeReportsChanges,
 	type TuiMouseDispatchResult,
 	type TuiMouseEvent,
 	type TuiMouseEventResult,
@@ -18,8 +23,10 @@ export class MouseRegion implements Component {
 		this.onMouse = onMouse;
 	}
 
-	render(width: number): string[] {
-		return this.child.render(width);
+	render(width: number): readonly string[] {
+		const lines = renderChildFor(this, this.child, width);
+		setSubtreeReportsChanges(this, reportsChanges(this.child));
+		return lines;
 	}
 
 	handleMouse(event: TuiMouseEvent): TuiMouseDispatchResult | TuiMouseEventResult | undefined {
@@ -29,5 +36,8 @@ export class MouseRegion implements Component {
 
 	invalidate(): void {
 		this.child.invalidate();
+		reportRenderChange(this);
 	}
 }
+
+markReportsChanges(MouseRegion);

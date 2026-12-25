@@ -18,6 +18,7 @@
  */
 
 import { EventEmitter } from "events";
+import { matchesKey } from "./keys.ts";
 
 const ESC = "\x1b";
 const DEFAULT_SEQUENCE_TIMEOUT_MS = 50;
@@ -27,6 +28,14 @@ const BRACKETED_PASTE_END = "\x1b[201~";
 // Color and program-status OSC replies, XTVersion, and Kitty graphics replies.
 // Until their header is complete, the input may be batched legacy Alt keystrokes.
 const TERMINAL_REPLY_HEADER_PATTERN = /^\x1b(?:\](?:1[01];|4;\d{1,3};|7501;\?)|P>\||_G(?:[a-z]=\d+,)*[a-z]=\d+;)/;
+// A recognized reply header waits for its terminator, also across network delays. If the terminator was lost, the
+// buffered string is dropped after this much time without input, so later keys are read again.
+const REPLY_TERMINATOR_TIMEOUT_MS = 10_000;
+// Longer than any encoding of one key press, so a paste chunk is never parsed as a key.
+const MAX_KEY_SEQUENCE_LENGTH = 32;
+// With Kitty keyboard flags a Ctrl+C press, its repeats and its release can arrive in one read on a slow link. A read
+// longer than this is never parsed as Ctrl+C, so a paste chunk is not split into sequences.
+const MAX_CTRL_C_READ_LENGTH = 4 * MAX_KEY_SEQUENCE_LENGTH;
 
 function isControlString(data: string): boolean {
 	return data.startsWith(`${ESC}]`) || data.startsWith(`${ESC}P`) || data.startsWith(`${ESC}_`);
@@ -198,6 +207,14 @@ function parseUnmodifiedKittyPrintableCodepoint(sequence: string): number | unde
 	return codepoint >= 32 ? codepoint : undefined;
 }
 
+/** Whether a read holds only Ctrl+C: a press, its repeats or its release, alone or together. */
+function isCtrlCRead(data: string): boolean {
+	if (data.length > MAX_CTRL_C_READ_LENGTH) return false;
+	if (data.length <= MAX_KEY_SEQUENCE_LENGTH && matchesKey(data, "ctrl+c")) return true;
+	const { sequences, remainder } = extractCompleteSequences(data);
+	return remainder === "" && sequences.length > 0 && sequences.every((sequence) => matchesKey(sequence, "ctrl+c"));
+}
+
 function extractCompleteSequences(buffer: string): { sequences: string[]; remainder: string } {
 	const sequences: string[] = [];
 	let pos = 0;
@@ -282,8 +299,9 @@ export type StdinBufferOptions = {
 	/**
 	 * Maximum time to wait for an incomplete keyboard or mouse sequence
 	 * (default: 50ms). Strings with a recognized terminal reply header wait for
-	 * their terminator instead, so delayed replies cannot become keypresses.
-	 * Ambiguous legacy Alt-key input still uses this timeout.
+	 * their terminator instead (up to 10 s without input, or until Ctrl+C), so
+	 * delayed replies cannot become keypresses. Ambiguous legacy Alt-key input
+	 * still uses this timeout.
 	 */
 	timeout?: number;
 	/**
@@ -309,6 +327,8 @@ export class StdinBuffer extends EventEmitter<StdinBufferEventMap> {
 	private readonly escapeTimeoutMs: number;
 	private pasteMode: boolean = false;
 	private pasteBuffer: string = "";
+	/** The last characters of the paste so far, which may start an end marker split across chunks. */
+	private pasteTail: string = "";
 	private pendingKittyPrintableCodepoint: number | undefined;
 
 	constructor(options: StdinBufferOptions = {}) {
@@ -343,19 +363,41 @@ export class StdinBuffer extends EventEmitter<StdinBufferEventMap> {
 			return;
 		}
 
+		// Upstream #11383: Ctrl+C always reaches the app. It ends a paste whose end sequence has not come, and drops a
+		// terminal reply whose terminator has not come; otherwise both would take it in as content. A paste or a reply
+		// never comes as a read that holds only Ctrl+C. This is not a key binding: the key is passed on, not handled.
+		// A paste has no idle limit. Over SSH or a slow link it can pause for seconds between chunks, and ending it
+		// early would turn the rest into typed keys, Enter included. With Kitty keyboard flags the press and the
+		// release of Ctrl+C can arrive in one read, which counts as Ctrl+C too.
+		if (
+			(this.pasteMode || (this.buffer.length > 0 && TERMINAL_REPLY_HEADER_PATTERN.test(this.buffer))) &&
+			isCtrlCRead(str)
+		) {
+			if (this.pasteMode) {
+				this.endUnterminatedPaste();
+			} else {
+				this.buffer = "";
+			}
+		}
+
 		this.buffer += str;
 
 		if (this.pasteMode) {
+			// Only the new text is searched, so a large paste arriving in many chunks is not rescanned per chunk.
+			const searched = this.pasteTail + this.buffer;
+			const found = searched.indexOf(BRACKETED_PASTE_END);
+			const endIndex = found === -1 ? -1 : this.pasteBuffer.length - this.pasteTail.length + found;
 			this.pasteBuffer += this.buffer;
+			this.pasteTail = searched.slice(1 - BRACKETED_PASTE_END.length);
 			this.buffer = "";
 
-			const endIndex = this.pasteBuffer.indexOf(BRACKETED_PASTE_END);
 			if (endIndex !== -1) {
 				const pastedContent = this.pasteBuffer.slice(0, endIndex);
 				const remaining = this.pasteBuffer.slice(endIndex + BRACKETED_PASTE_END.length);
 
 				this.pasteMode = false;
 				this.pasteBuffer = "";
+				this.pasteTail = "";
 				this.pendingKittyPrintableCodepoint = undefined;
 
 				this.emit("paste", pastedContent);
@@ -381,6 +423,7 @@ export class StdinBuffer extends EventEmitter<StdinBufferEventMap> {
 			this.buffer = this.buffer.slice(startIndex + BRACKETED_PASTE_START.length);
 			this.pasteMode = true;
 			this.pasteBuffer = this.buffer;
+			this.pasteTail = this.buffer.slice(1 - BRACKETED_PASTE_END.length);
 			this.buffer = "";
 
 			const endIndex = this.pasteBuffer.indexOf(BRACKETED_PASTE_END);
@@ -390,6 +433,7 @@ export class StdinBuffer extends EventEmitter<StdinBufferEventMap> {
 
 				this.pasteMode = false;
 				this.pasteBuffer = "";
+				this.pasteTail = "";
 				this.pendingKittyPrintableCodepoint = undefined;
 
 				this.emit("paste", pastedContent);
@@ -413,7 +457,13 @@ export class StdinBuffer extends EventEmitter<StdinBufferEventMap> {
 			// Flushing it would turn a delayed tail into text and an OSC's BEL
 			// terminator into Ctrl+G (the external editor shortcut). Other input,
 			// including Alt+] followed by text, must retain bounded recovery.
-			if (TERMINAL_REPLY_HEADER_PATTERN.test(this.buffer)) return;
+			if (TERMINAL_REPLY_HEADER_PATTERN.test(this.buffer)) {
+				this.timeout = setTimeout(() => {
+					this.timeout = null;
+					this.buffer = "";
+				}, REPLY_TERMINATOR_TIMEOUT_MS);
+				return;
+			}
 			const timeoutMs = this.buffer === ESC ? this.escapeTimeoutMs : this.timeoutMs;
 			this.timeout = setTimeout(() => {
 				const flushed = this.flush();
@@ -430,6 +480,20 @@ export class StdinBuffer extends EventEmitter<StdinBufferEventMap> {
 				}
 			}, timeoutMs);
 		}
+	}
+
+	/** End a paste whose end sequence never came, and emit what came of it as the paste. */
+	private endUnterminatedPaste(): void {
+		if (this.timeout) {
+			clearTimeout(this.timeout);
+			this.timeout = null;
+		}
+		const pastedContent = this.pasteBuffer;
+		this.pasteBuffer = "";
+		this.pasteTail = "";
+		this.pasteMode = false;
+		this.pendingKittyPrintableCodepoint = undefined;
+		if (pastedContent.length > 0) this.emit("paste", pastedContent);
 	}
 
 	private emitDataSequence(sequence: string): void {
@@ -467,6 +531,7 @@ export class StdinBuffer extends EventEmitter<StdinBufferEventMap> {
 		this.buffer = "";
 		this.pasteMode = false;
 		this.pasteBuffer = "";
+		this.pasteTail = "";
 		this.pendingKittyPrintableCodepoint = undefined;
 	}
 

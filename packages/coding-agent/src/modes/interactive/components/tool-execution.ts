@@ -5,7 +5,12 @@ import {
 	getCapabilities,
 	Image,
 	MouseRegion,
+	markReportsChanges,
+	renderChildFor,
+	reportRenderChange,
+	reportsChanges,
 	Spacer,
+	setSubtreeReportsChanges,
 	Text,
 	type TUI,
 	type TuiMouseEvent,
@@ -15,7 +20,12 @@ import type { ToolDefinition, ToolRenderContext, ToolRenderers } from "../../../
 /** What this component needs from a tool: how to draw it, without executing it. */
 export type { ToolRenderers };
 
-import { formatToolCallWithArgs, getTextOutput as getRenderedTextOutput } from "../../../core/tools/render-utils.ts";
+import {
+	formatToolCallWithArgs,
+	getTextOutput as getRenderedTextOutput,
+	stopToolTimer,
+} from "../../../core/tools/render-utils.ts";
+import { renderersMayHighlight } from "../../../core/tools/renderers/highlighting.ts";
 import { ensurePngTranscoder } from "../../../utils/image-convert.ts";
 import { theme } from "../theme/theme.ts";
 import { keyHint, keyText } from "./keybinding-hints.ts";
@@ -34,6 +44,10 @@ export class ToolExecutionComponent extends Container {
 	private contentTextRegion: MouseRegion;
 	private selfRenderContainer: Container;
 	private selfRenderHeight = 0;
+	// Self-rendered output for the parts' lines it was built from (content, image spacers and images), so an unchanged
+	// tool returns the same array.
+	private selfLines?: { parts: readonly (readonly string[])[]; lines: readonly string[] };
+	private readonly emptyLines: readonly string[] = [];
 	private callRendererComponent?: Component;
 	private resultRendererComponent?: Component;
 	private rendererState: any = {};
@@ -173,12 +187,28 @@ export class ToolExecutionComponent extends Container {
 
 	/**
 	 * Show new partial arguments. Applied at the next render, so a call streaming many argument deltas between two
-	 * frames runs its renderer once per frame, not once per delta (#9265).
+	 * frames runs its renderer once per frame, not once per delta (#9265). Returns whether `args` are new arguments,
+	 * which may change what this draws.
 	 */
-	updateArgs(args: any): void {
+	updateArgs(args: any): boolean {
+		// Every message_update hands every tool call of the message its arguments again, and ToolCallArgumentsStream
+		// returns the same object until they change: the same object is the same arguments, and drawing them again is
+		// wasted work that grows with their size (the write and edit renderers go over the whole file content).
+		if (args === this.args) return false;
 		this.args = args;
 		this.argsPending = true;
+		// The containers this is in keep its lines until told of a change: without this they would draw the old arguments.
+		reportRenderChange(this);
 		this.ui.requestRender();
+		return true;
+	}
+
+	/**
+	 * Stop what keeps this row asking for frames once it gets no final result: it left the transcript, or its run
+	 * ended (claim T5). The elapsed time stays as it was.
+	 */
+	dispose(): void {
+		stopToolTimer(this.rendererState);
 	}
 
 	markExecutionStarted(): void {
@@ -233,34 +263,55 @@ export class ToolExecutionComponent extends Container {
 		this.updateDisplay();
 	}
 
-	override render(width: number): string[] {
+	/** Whether this row may show code highlighted in one of `languages` (lowercase names). */
+	mayHighlight(languages: ReadonlySet<string>): boolean {
+		return renderersMayHighlight(this.toolDefinition, this.args, languages);
+	}
+
+	override render(width: number): readonly string[] {
 		if (this.argsPending) this.updateDisplay();
 		if (this.hideComponent) {
-			return [];
+			this.noteRendered();
+			this.selfLines = undefined;
+			return this.emptyLines;
 		}
 
 		if (this.hasRendererDefinition() && this.getRenderShell() === "self") {
-			const contentLines = this.selfRenderContainer.render(width);
+			this.noteRendered();
+			// Every part returns the same array while its lines are unchanged, so the same arrays are the same lines.
+			const parts = [renderChildFor(this, this.selfRenderContainer, width)];
+			let reports = reportsChanges(this.selfRenderContainer);
+			for (let i = 0; i < this.imageComponents.length; i++) {
+				const spacer = this.imageSpacers[i];
+				if (spacer) parts.push(renderChildFor(this, spacer, width));
+				const imageComponent = this.imageComponents[i];
+				if (imageComponent) {
+					parts.push(renderChildFor(this, imageComponent, width));
+					if (!reportsChanges(imageComponent)) reports = false;
+				}
+			}
+			setSubtreeReportsChanges(this, reports);
+			const contentLines = parts[0]!;
 			this.selfRenderHeight = contentLines.length;
+			const previous = this.selfLines?.parts;
+			if (previous?.length === parts.length && previous.every((part, i) => part === parts[i])) {
+				return this.selfLines!.lines;
+			}
 			if (contentLines.length === 0 && this.imageComponents.length === 0) {
-				return [];
+				this.selfLines = undefined;
+				return this.emptyLines;
 			}
 
 			const lines: string[] = [];
 			if (contentLines.length > 0) {
 				lines.push("");
-				lines.push(...contentLines);
+				// Append in a loop: spreading hundreds of thousands of wrapped lines exceeds V8's argument limit.
+				for (const line of contentLines) lines.push(line);
 			}
-			for (let i = 0; i < this.imageComponents.length; i++) {
-				const spacer = this.imageSpacers[i];
-				if (spacer) {
-					lines.push(...spacer.render(width));
-				}
-				const imageComponent = this.imageComponents[i];
-				if (imageComponent) {
-					lines.push(...imageComponent.render(width));
-				}
+			for (let i = 1; i < parts.length; i++) {
+				lines.push(...parts[i]!);
 			}
+			this.selfLines = { parts, lines };
 			return lines;
 		}
 
@@ -398,6 +449,7 @@ export class ToolExecutionComponent extends Container {
 		if (this.hasRendererDefinition() && !hasContent && this.imageComponents.length === 0) {
 			this.hideComponent = true;
 		}
+		reportRenderChange(this);
 	}
 
 	private getTextOutput(): string {
@@ -417,3 +469,5 @@ export class ToolExecutionComponent extends Container {
 		return text;
 	}
 }
+
+markReportsChanges(ToolExecutionComponent);

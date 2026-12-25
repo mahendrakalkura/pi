@@ -42,7 +42,9 @@ import type {
 	ImagesContext,
 	ImagesOptions,
 	Model,
+	ModelCost,
 	ModelCostRates,
+	ModelCostWindows,
 	ModelThinkingLevel,
 	ModelType,
 	ModelTypeMap,
@@ -188,12 +190,26 @@ export interface Provider<TApi extends Api = Api> {
 	getAllModels?(): readonly ProviderModel<TApi>[];
 
 	/**
+	 * Recommended chat model for the current account, if known. Read synchronously
+	 * from memory, without I/O. Dynamic providers update it in refreshModels().
+	 */
+	getDefaultModelId?(): string | undefined;
+
+	/**
 	 * Dynamic providers only: restore `context.stored` and optionally fetch a newer list using
 	 * the effective credential. Implementations retain their previous list on failure, publish
 	 * persistence and synchronous state changes through `context.publish()`, and honor the
 	 * shared abort signal for blocking work.
 	 */
 	refreshModels?(context: RefreshModelsContext): Promise<void>;
+
+	/**
+	 * What the network phase of `refreshModels` needs. "credential" (the default) receives the
+	 * effective credential, so an expired OAuth token is refreshed first. "configured" is for catalogs
+	 * served by a source other than the provider, such as pi.dev: the phase still runs only when the
+	 * provider is configured, but OAuth is never refreshed for it and `context.credential` is undefined.
+	 */
+	readonly refreshModelsAuth?: "credential" | "configured";
 
 	/**
 	 * Optional provider policy for credential-specific model availability.
@@ -211,6 +227,12 @@ export interface Provider<TApi extends Api = Api> {
 		models: readonly ProviderModel<TApi>[],
 		credential: Credential | undefined,
 	): readonly ProviderModel<TApi>[];
+
+	/**
+	 * Chat APIs `stream` and `streamSimple` implement, also before the provider lists a model on them.
+	 * Callers also treat an api as implemented when the provider lists a chat model on it, so unset changes nothing.
+	 */
+	readonly chatApis?: readonly Api[];
 
 	/** Stream a normalized transcript. `Models` normalizes the caller's `Context` before dispatching here. */
 	stream<T extends TApi>(
@@ -231,12 +253,24 @@ export interface Provider<TApi extends Api = Api> {
 	): AssistantMessageEventStream;
 	cancelDeferred?(model: Model<TApi>, handle: DeferredHandle, options?: DeferredCancelOptions): Promise<void>;
 
+	/**
+	 * Image APIs `generateImages` implements, also before the provider lists a model on them. Callers
+	 * also treat an api as implemented when the provider lists an image model on it, so unset changes nothing.
+	 */
+	readonly imageApis?: readonly ImageApi[];
+
 	/** Present when the provider supports dedicated image models. Never rejects. */
 	generateImages?(
 		model: ImageModel<ImageApi>,
 		context: ImagesContext,
 		options?: ImagesOptions,
 	): Promise<AssistantImages>;
+
+	/**
+	 * Classifier APIs `classify` implements, also before the provider lists a model on them. Callers
+	 * also treat an api as implemented when the provider lists a classifier model on it, so unset changes nothing.
+	 */
+	readonly classifierApis?: readonly ClassifierApi[];
 
 	/** Present when the provider supports structured classifier models. Never rejects. */
 	classify?(
@@ -381,7 +415,11 @@ export interface CreateModelsOptions {
 	identity?: ClientIdentity;
 }
 
-function mergeHeaders(
+/**
+ * `override`'s headers over `base`'s, names compared case-insensitively: an override replaces every base header of its
+ * name in any case. `undefined` when both are.
+ */
+export function mergeHeaders(
 	base: ProviderHeaders | undefined,
 	override: ProviderHeaders | undefined,
 ): ProviderHeaders | undefined {
@@ -553,7 +591,8 @@ class ModelsImpl implements MutableModels {
 		const stored = await this.modelsStore.read(provider.id, { signal });
 		await provider.refreshModels({
 			credential,
-			stored: stored ? withKnownModelTypes(structuredClone(stored)) : undefined,
+			// The store's read() returns an entry this call owns, so the provider gets it without another copy.
+			stored: stored ? withKnownModelTypes(stored) : undefined,
 			publish: (publication) => this.publishProviderModels(provider.id, generation, signal, publication),
 			allowNetwork,
 			force: allowNetwork ? force : undefined,
@@ -591,9 +630,16 @@ class ModelsImpl implements MutableModels {
 					if (credentialError !== undefined) throw credentialError;
 					if (!allowNetwork || signal.aborted) return;
 
-					const credential = await this.resolveRefreshCredential(provider, storedCredential, signal);
-					if (!credential) return;
-					await this.runProviderRefreshPhase(provider, credential, true, options.force, generation, signal);
+					const network = await this.resolveNetworkRefresh(provider, storedCredential, signal);
+					if (!network) return;
+					await this.runProviderRefreshPhase(
+						provider,
+						network.credential,
+						true,
+						options.force,
+						generation,
+						signal,
+					);
 				})();
 
 				try {
@@ -622,6 +668,19 @@ class ModelsImpl implements MutableModels {
 		}
 
 		return { aborted: callerSignal.aborted, errors: new Map(errors) };
+	}
+
+	/** The credential for the network refresh phase, or undefined when the provider is not configured. */
+	private async resolveNetworkRefresh(
+		provider: Provider,
+		stored: Credential | undefined,
+		signal: AbortSignal,
+	): Promise<{ credential?: Credential } | undefined> {
+		if (provider.refreshModelsAuth === "configured") {
+			return (await this.checkProviderAuth(provider, stored, signal)) ? {} : undefined;
+		}
+		const credential = await this.resolveRefreshCredential(provider, stored, signal);
+		return credential ? { credential } : undefined;
 	}
 
 	private async resolveRefreshCredential(
@@ -683,8 +742,14 @@ class ModelsImpl implements MutableModels {
 			}
 		}
 
-		const resolution = await resolveProviderAuth(provider, this.credentials, this.authContext, { signal });
-		return resolution ? { source: resolution.source, type: "api_key" } : undefined;
+		// Resolve with the credential read above. Reading it again could find an expired OAuth
+		// credential written meanwhile and refresh it, which checking auth must never do (#11692).
+		try {
+			const resolution = await apiKey.resolve({ ctx: this.authContext, credential, signal });
+			return resolution ? { source: resolution.source, type: "api_key" } : undefined;
+		} catch (error) {
+			throw new ModelsError("auth", `API key auth failed for provider ${provider.id}`, { cause: error });
+		}
 	}
 
 	checkAuth(providerId: string, options?: AuthOperationOptions): Promise<AuthCheck | undefined> {
@@ -786,7 +851,11 @@ class ModelsImpl implements MutableModels {
 		if (!method?.login) {
 			throw new ModelsError("auth", `${provider.name} does not support ${type} login`);
 		}
-		const loginOperation: Promise<Credential> = method.login({ ...interaction, signal }, options);
+		// The optional member is bound, not only spread: it may live on a prototype (a class instance).
+		const loginOperation: Promise<Credential> = method.login(
+			{ ...interaction, signal, catchRedirect: interaction.catchRedirect?.bind(interaction) },
+			options,
+		);
 		const credential = await raceWithAbortSignal(loginOperation, signal);
 		let mutationStarted = false;
 		let markMutationStarted: (() => void) | undefined;
@@ -915,6 +984,7 @@ class ModelsImpl implements MutableModels {
 				return provider.stream(requestModel, transcript, requestOptions as ApiStreamOptions<TApi>);
 			},
 			observeModelRequest(model, options, false),
+			options?.signal,
 		);
 	}
 
@@ -936,6 +1006,7 @@ class ModelsImpl implements MutableModels {
 				return provider.streamSimple(requestModel, transcript, requestOptions as SimpleStreamOptions);
 			},
 			observeModelRequest(model, options, false),
+			options?.signal,
 		);
 	}
 
@@ -963,6 +1034,7 @@ class ModelsImpl implements MutableModels {
 				return provider.fetchDeferred(requestModel, handle, requestOptions as DeferredFetchOptions);
 			},
 			observeModelRequest(model, options, true),
+			options?.signal,
 		);
 	}
 
@@ -1047,6 +1119,8 @@ export interface CreateProviderOptions<TApi extends Api = Api> {
 	 * publishes it transactionally and drops models of unknown types.
 	 */
 	fetchModels?: (context: RefreshModelsContext) => Promise<readonly ProviderModel<TApi>[]>;
+	/** Optional provider-recommended default chat model id. See `Provider.getDefaultModelId`. */
+	getDefaultModelId?: () => string | undefined;
 	/** Credential-specific chat model availability. See `Provider.filterModels`. */
 	filterModels?: (models: readonly Model<TApi>[], credential: Credential | undefined) => readonly Model<TApi>[];
 	/** Credential-specific availability across every model type. See `Provider.filterAllModels`. */
@@ -1083,37 +1157,61 @@ export function createProvider<TApi extends Api = Api>(input: CreateProviderOpti
 	const images = input.images as Partial<Record<string, ProviderImages>> | undefined;
 	const classifiers = input.classifiers as Partial<Record<string, ProviderClassifier>> | undefined;
 	const streams = single ? [single] : Object.values(byApi ?? {}).filter((entry) => entry !== undefined);
-	const imageImplementations = Object.values(images ?? {}).filter((entry) => entry !== undefined);
-	const classifierImplementations = Object.values(classifiers ?? {}).filter((entry) => entry !== undefined);
-	if (streams.length === 0 && imageImplementations.length === 0 && classifierImplementations.length === 0) {
+	const imageApis = Object.keys(images ?? {}).filter((api) => images?.[api] !== undefined);
+	const classifierApis = Object.keys(classifiers ?? {}).filter((api) => classifiers?.[api] !== undefined);
+	if (streams.length === 0 && imageApis.length === 0 && classifierApis.length === 0) {
 		throw new Error(`Provider ${input.id}: at least one of "api", "images", or "classifiers" is required.`);
 	}
 
 	const baselineModels = input.models;
-	let dynamicModels: readonly ProviderModel<TApi>[] = [];
 	const fetchModels = input.fetchModels;
-	const currentModels = (): readonly ProviderModel<TApi>[] => {
+	const chatModelsOf = (models: readonly ProviderModel<TApi>[]): readonly Model<TApi>[] =>
+		models.filter((model): model is Model<TApi> => isModelType(model, "chat"));
+	// A single implementation carries no api name: it serves the apis of the models it was created with.
+	const chatApis = single
+		? [...new Set(chatModelsOf(input.models).map((model) => model.api))]
+		: Object.keys(byApi ?? {}).filter((api) => byApi?.[api] !== undefined);
+	// Merged once per publish, not per read: getModels() is on hot paths such as Models.getModel() (#12311).
+	let allModels: readonly ProviderModel<TApi>[] = baselineModels;
+	let chatModels = chatModelsOf(allModels);
+	const setDynamicModels = (dynamicModels: readonly ProviderModel<TApi>[]): void => {
 		const merged = [...baselineModels];
+		const indexByKey = new Map<string, number>();
+		const keyOf = (model: ProviderModel<TApi>) => `${getModelType(model)}\0${model.id}`;
+		merged.forEach((model, index) => {
+			const key = keyOf(model);
+			if (!indexByKey.has(key)) indexByKey.set(key, index);
+		});
 		for (const model of dynamicModels) {
-			const index = merged.findIndex(
-				(entry) => getModelType(entry) === getModelType(model) && entry.id === model.id,
-			);
-			if (index >= 0) merged[index] = model;
-			else merged.push(model);
+			const key = keyOf(model);
+			const index = indexByKey.get(key);
+			if (index !== undefined) {
+				merged[index] = model;
+			} else {
+				indexByKey.set(key, merged.length);
+				merged.push(model);
+			}
 		}
-		return merged;
+		allModels = merged;
+		chatModels = chatModelsOf(merged);
 	};
 	const apiFor = (model: Model<Api>): ProviderStreams | undefined => single ?? byApi?.[model.api];
 
 	const dispatch = (
 		model: Model<Api>,
 		run: (streams: ProviderStreams) => AssistantMessageEventStream,
+		signal?: AbortSignal,
 	): AssistantMessageEventStream => {
 		const streams = apiFor(model);
 		if (!streams) {
-			return lazyStream(model, async () => {
-				throw new ModelsError("stream", `Provider ${input.id} has no API implementation for "${model.api}"`);
-			});
+			return lazyStream(
+				model,
+				async () => {
+					throw new ModelsError("stream", `Provider ${input.id} has no API implementation for "${model.api}"`);
+				},
+				undefined,
+				signal,
+			);
 		}
 		return run(streams);
 	};
@@ -1124,8 +1222,9 @@ export function createProvider<TApi extends Api = Api>(input: CreateProviderOpti
 		baseUrl: input.baseUrl,
 		headers: input.headers,
 		auth: input.auth,
-		getModels: () => currentModels().filter((model): model is Model<TApi> => isModelType(model, "chat")),
-		getAllModels: currentModels,
+		getModels: () => chatModels,
+		getAllModels: () => allModels,
+		getDefaultModelId: input.getDefaultModelId,
 		refreshModels: fetchModels
 			? async (context) => {
 					if (context.stored) {
@@ -1134,9 +1233,7 @@ export function createProvider<TApi extends Api = Api>(input: CreateProviderOpti
 							.map((model) => model as ProviderModel<TApi>);
 						if (
 							!(await context.publish({
-								update: () => {
-									dynamicModels = restored;
-								},
+								update: () => setDynamicModels(restored),
 							}))
 						) {
 							return;
@@ -1148,31 +1245,38 @@ export function createProvider<TApi extends Api = Api>(input: CreateProviderOpti
 					const refreshed = fetched.filter(hasKnownModelType);
 					await context.publish({
 						persist: { models: refreshed, checkedAt: Date.now() },
-						update: () => {
-							dynamicModels = refreshed;
-						},
+						update: () => setDynamicModels(refreshed),
 					});
 				}
 			: undefined,
 		filterModels: input.filterModels,
 		filterAllModels: input.filterAllModels,
-		stream: (model, context, options) => dispatch(model, (streams) => streams.stream(model, context, options)),
+		...(chatApis.length > 0 && { chatApis }),
+		...(imageApis.length > 0 && { imageApis }),
+		...(classifierApis.length > 0 && { classifierApis }),
+		stream: (model, context, options) =>
+			dispatch(model, (streams) => streams.stream(model, context, options), options?.signal),
 		streamSimple: (model, context, options) =>
-			dispatch(model, (streams) => streams.streamSimple(model, context, options)),
+			dispatch(model, (streams) => streams.streamSimple(model, context, options), options?.signal),
 	};
 
 	if (streams.some((entry) => entry.fetchDeferred !== undefined)) {
 		provider.fetchDeferred = (model, handle, options) =>
-			lazyStream(model, async () => {
-				const implementation = apiFor(model);
-				if (!implementation?.fetchDeferred) {
-					throw new ModelsError(
-						"provider",
-						`Provider ${input.id} does not support deferred responses for "${model.api}"`,
-					);
-				}
-				return implementation.fetchDeferred(model, handle, options);
-			});
+			lazyStream(
+				model,
+				async () => {
+					const implementation = apiFor(model);
+					if (!implementation?.fetchDeferred) {
+						throw new ModelsError(
+							"provider",
+							`Provider ${input.id} does not support deferred responses for "${model.api}"`,
+						);
+					}
+					return implementation.fetchDeferred(model, handle, options);
+				},
+				undefined,
+				options?.signal,
+			);
 	}
 	if (streams.some((entry) => entry.cancelDeferred !== undefined)) {
 		provider.cancelDeferred = async (model, handle, options) => {
@@ -1186,7 +1290,7 @@ export function createProvider<TApi extends Api = Api>(input: CreateProviderOpti
 			await implementation.cancelDeferred(model, handle, options);
 		};
 	}
-	if (images && imageImplementations.length > 0) {
+	if (images && imageApis.length > 0) {
 		provider.generateImages = async (model, context, options) => {
 			const implementation = images[model.api];
 			if (!implementation) {
@@ -1201,7 +1305,7 @@ export function createProvider<TApi extends Api = Api>(input: CreateProviderOpti
 			return implementation.generateImages(model, context, options);
 		};
 	}
-	if (classifiers && classifierImplementations.length > 0) {
+	if (classifiers && classifierApis.length > 0) {
 		provider.classify = async (model, context, options) => {
 			const implementation = classifiers[model.api];
 			if (!implementation) {
@@ -1233,9 +1337,55 @@ export function hasApi<TApi extends Api>(model: AnyModel, api: TApi): model is M
 	return isModelType(model, "chat") && model.api === api;
 }
 
-export function calculateCost(model: AnyModel, usage: Usage): Usage["cost"] {
+const COST_WINDOW_LOCALE = "en-US";
+const costWindowFormats = new Map<string, Intl.DateTimeFormat>();
+
+function inCostWindows(windows: ModelCostWindows, at: number): boolean {
+	let format = costWindowFormats.get(windows.timeZone);
+	if (!format) {
+		format = new Intl.DateTimeFormat(COST_WINDOW_LOCALE, {
+			timeZone: windows.timeZone,
+			weekday: "short",
+			year: "numeric",
+			month: "2-digit",
+			day: "2-digit",
+			hour: "numeric",
+			hourCycle: "h23",
+		});
+		costWindowFormats.set(windows.timeZone, format);
+	}
+	let weekday = "";
+	let hour = -1;
+	let year = "";
+	let month = "";
+	let date = "";
+	for (const part of format.formatToParts(at)) {
+		if (part.type === "weekday") weekday = part.value.toLowerCase();
+		if (part.type === "hour") hour = Number(part.value);
+		if (part.type === "year") year = part.value;
+		if (part.type === "month") month = part.value;
+		if (part.type === "day") date = part.value;
+	}
+	if (!windows.days.some((day) => day === weekday)) return false;
+	if (windows.excludeDates?.includes(`${year}-${month}-${date}`)) return false;
+	return windows.hours.some((range) => hour >= range.start && hour < range.end);
+}
+
+/** The schedule entry in effect at `at`, else the base rates. */
+function scheduledRates(cost: ModelCost, at: number): ModelCostRates {
+	for (const entry of cost.schedule ?? []) {
+		if (entry.from !== undefined && at < Date.parse(entry.from)) continue;
+		if (entry.until !== undefined && at >= Date.parse(entry.until)) continue;
+		if (entry.windows && !inCostWindows(entry.windows, at)) continue;
+		return entry;
+	}
+	return cost;
+}
+
+/** Prices `usage` with the model's rates in effect at `requestedAt`, the request start in epoch milliseconds. */
+export function calculateCost(model: AnyModel, usage: Usage, requestedAt: number = Date.now()): Usage["cost"] {
 	const inputTokens = usage.input + usage.cacheRead + usage.cacheWrite;
-	let rates: ModelCostRates = model.cost;
+	let rates: ModelCostRates = scheduledRates(model.cost, requestedAt);
 	let matchedThreshold = -1;
 	for (const tier of model.cost.tiers ?? []) {
 		if (inputTokens > tier.inputTokensAbove && tier.inputTokensAbove > matchedThreshold) {
@@ -1247,8 +1397,12 @@ export function calculateCost(model: AnyModel, usage: Usage): Usage["cost"] {
 	// Anthropic charges 2x base input for 1h cache writes.
 	const longWrite = usage.cacheWrite1h ?? 0;
 	const shortWrite = usage.cacheWrite - longWrite;
+	// Image models price image tokens at `imageOutput` and the rest of output at `output`. Without the
+	// provider's split, all output counts as image tokens: the image price never undercharges.
+	const imageRate = model.cost.imageOutput;
+	const imageTokens = imageRate === undefined ? 0 : Math.min(usage.output, usage.imageOutput ?? usage.output);
 	usage.cost.input = (rates.input / 1000000) * usage.input;
-	usage.cost.output = (rates.output / 1000000) * usage.output;
+	usage.cost.output = (rates.output * (usage.output - imageTokens) + (imageRate ?? 0) * imageTokens) / 1000000;
 	usage.cost.cacheRead = (rates.cacheRead / 1000000) * usage.cacheRead;
 	usage.cost.cacheWrite = (rates.cacheWrite * shortWrite + rates.input * 2 * longWrite) / 1000000;
 	usage.cost.total = usage.cost.input + usage.cost.output + usage.cost.cacheRead + usage.cost.cacheWrite;
@@ -1257,14 +1411,23 @@ export function calculateCost(model: AnyModel, usage: Usage): Usage["cost"] {
 }
 
 const EXTENDED_THINKING_LEVELS: ModelThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+const GOOGLE_SUPPORTED_THINKING_LEVELS = new Set(["minimal", "low", "medium", "high", "xhigh"]);
 
 export function getSupportedThinkingLevels<TApi extends Api>(model: Model<TApi>): ModelThinkingLevel[] {
 	if (!model.reasoning) return ["off"];
 
+	const isGoogleApi = model.api === "google-generative-ai" || model.api === "google-vertex";
 	return EXTENDED_THINKING_LEVELS.filter((level) => {
 		const mapped = model.thinkingLevelMap?.[level];
 		if (mapped === null) return false;
-		if (level === "xhigh" || level === "max") return mapped !== undefined;
+		if (level === "xhigh" || level === "max") {
+			if (mapped === undefined) return false;
+			if (isGoogleApi) return GOOGLE_SUPPORTED_THINKING_LEVELS.has(mapped.toLowerCase());
+			return true;
+		}
+		if (isGoogleApi && level !== "off" && mapped !== undefined) {
+			return GOOGLE_SUPPORTED_THINKING_LEVELS.has(mapped.toLowerCase());
+		}
 		return true;
 	});
 }
